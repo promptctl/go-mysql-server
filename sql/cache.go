@@ -12,13 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// NOTICE (Apache License 2.0, section 4(b)): this file was modified in 2026 by
+// Brandon Fryslie for the links-issue-tracker (`lit`) project. It is not the
+// upstream github.com/dolthub/go-mysql-server version. What changed, why, and
+// what would let the change be dropped are recorded in the patch ledger that
+// README.lit-fork.md at the root of this fork points to.
+
 package sql
 
 import (
 	"fmt"
 	"runtime"
 
-	lru "github.com/hashicorp/golang-lru"
+	lru "github.com/promptctl/primitives/lruany"
 )
 
 // ErrKeyNotFound is returned when the key could not be found in the cache.
@@ -36,13 +42,25 @@ func (l *lruCache) Size() int {
 }
 
 func newLRUCache(memory Freeable, r Reporter, size uint) *lruCache {
-	lru, _ := lru.New(int(size))
 	return &lruCache{
 		memory:   memory,
 		reporter: r,
-		cache:    lru,
+		cache:    mustNewLRU(int(size)),
 		size:     int(size),
 	}
+}
+
+// mustNewLRU panics on a rejected size instead of discarding the constructor's
+// error. The replaced cache library's constructor handed back a pointer that
+// panicked at first use, so a discarded error surfaced far from its cause; the
+// replacement returns nil, which would surface as a nil dereference equally far
+// away. Panicking here keeps the failure at the call that owns the bad size.
+func mustNewLRU(size int) *lru.Cache {
+	cache, err := lru.New(size)
+	if err != nil {
+		panic(fmt.Sprintf("sql: constructing an LRU cache of size %d: %v", size, err))
+	}
+	return cache
 }
 
 func (l *lruCache) Put(k uint64, v interface{}) error {
@@ -62,7 +80,7 @@ func (l *lruCache) Get(k uint64) (interface{}, error) {
 }
 
 func (l *lruCache) Free() {
-	l.cache, _ = lru.New(l.size)
+	l.cache = mustNewLRU(l.size)
 }
 
 func (l *lruCache) Dispose() {
