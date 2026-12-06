@@ -15,17 +15,17 @@
 package types
 
 import (
+	"encoding/hex"
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/vitess/go/mysql"
 	"github.com/dolthub/vitess/go/sqltypes"
 	"github.com/dolthub/vitess/go/vt/proto/query"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
-	"github.com/shopspring/decimal"
 	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -88,8 +88,8 @@ func ApproximateTypeFromValue(val interface{}) sql.Type {
 			}
 		}
 		return typ
-	case decimal.Decimal:
-		str := v.String()
+	case *apd.Decimal:
+		str := v.Text('f')
 		dotIdx := strings.Index(str, ".")
 		if len(str) > 66 {
 			return Float64
@@ -108,11 +108,6 @@ func ApproximateTypeFromValue(val interface{}) sql.Type {
 			}
 			return typ
 		}
-	case decimal.NullDecimal:
-		if !v.Valid {
-			return Float64
-		}
-		return ApproximateTypeFromValue(v.Decimal)
 	case nil:
 		return Null
 	default:
@@ -362,14 +357,7 @@ func ColumnTypeToType(ct *sqlparser.ColumnType) (sql.Type, error) {
 			if err != nil {
 				return nil, err
 			}
-			switch length {
-			case 0, 1, 2, 3, 4, 5:
-				return nil, fmt.Errorf("TIME length not yet supported")
-			case 6:
-				return Time, nil
-			default:
-				return nil, fmt.Errorf("TIME only supports a length from 0 to 6")
-			}
+			return CreateTimespanType(int(length))
 		}
 		return Time, nil
 	case "timestamp":
@@ -459,7 +447,7 @@ func ColumnTypeToType(ct *sqlparser.ColumnType) (sql.Type, error) {
 // CompareNulls compares two values, and returns true if either is null.
 // The returned integer represents the ordering, with a rule that states nulls
 // as being ordered before non-nulls.
-func CompareNulls(a interface{}, b interface{}) (bool, int) {
+func CompareNulls(a, b any) (bool, int) {
 	aIsNull := a == nil
 	bIsNull := b == nil
 	if aIsNull && bIsNull {
@@ -545,31 +533,7 @@ func TypesEqual(a, b sql.Type) bool {
 	}
 	// Some types cannot be compared structurally as they contain non-comparable types (such as slices), so we handle
 	// those separately.
-	switch at := a.(type) {
-	case EnumType:
-		aEnumType := at
-		bEnumType := b.(EnumType)
-		if len(aEnumType.idxToVal) != len(bEnumType.idxToVal) {
-			return false
-		}
-		for i := 0; i < len(aEnumType.idxToVal); i++ {
-			if aEnumType.idxToVal[i] != bEnumType.idxToVal[i] {
-				return false
-			}
-		}
-		return aEnumType.collation == bEnumType.collation
-	case SetType:
-		aSetType := at
-		bSetType := b.(SetType)
-		if len(aSetType.bitToVal) != len(bSetType.bitToVal) {
-			return false
-		}
-		for bit, aVal := range aSetType.bitToVal {
-			if bVal, ok := bSetType.bitToVal[bit]; ok && aVal != bVal {
-				return false
-			}
-		}
-		return aSetType.collation == bSetType.collation
+	switch a.(type) {
 	case TupleType:
 		if tupA, ok := a.(TupleType); ok {
 			if tupB, ok := b.(TupleType); ok && len(tupA) == len(tupB) {
@@ -669,7 +633,7 @@ func generalizeNumberTypes(a, b sql.Type) sql.Type {
 // TODO: Create and handle "Illegal mix of collations" error
 // TODO: Handle extended types, like DoltgresType
 func GeneralizeTypes(a, b sql.Type) sql.Type {
-	if reflect.DeepEqual(a, b) {
+	if a != nil && b != nil && a.Equals(b) {
 		return a
 	}
 
@@ -768,18 +732,78 @@ func GeneralizeTypes(a, b sql.Type) sql.Type {
 // TypeAwareConversion converts a value to a specified type, with awareness of the value's original type. This is
 // necessary because some types, such as EnumType and SetType, are stored as ints and require information from the
 // original type to properly convert to strings.
-func TypeAwareConversion(ctx *sql.Context, val interface{}, originalType sql.Type, convertedType sql.Type) (interface{}, sql.ConvertInRange, error) {
+func TypeAwareConversion(ctx *sql.Context, val any, origType, convType sql.Type) (any, sql.ConvertInRange, error) {
 	if val == nil {
 		return nil, sql.InRange, nil
 	}
+	// Extended types encode a value's shape (precision/scale, category, etc.) in the type itself,
+	// so converting between two of them requires the source type's identity.
+	// Type.Convert only checks whether a value already matches the target type's own native Go
+	// representation, so it can't perform this kind of cross-type conversion.
+	if oet, ok := origType.(sql.ExtendedType); ok {
+		if cet, ok := convType.(sql.ExtendedType); ok {
+			if oet.Equals(cet) {
+				return val, sql.InRange, nil
+			}
+			return cet.ConvertToType(ctx, oet, val, 'a')
+		}
+	}
+
 	var err error
-	if (IsEnum(originalType) || IsSet(originalType)) && IsText(convertedType) {
-		val, _, err = ConvertToCollatedString(ctx, val, originalType)
+	switch {
+	// Binary string blobs represent hexadecimal values when converting to a numeric type
+	case IsBlobType(origType) && IsNumber(convType):
+		if bin, isBinary := val.([]byte); isBinary {
+			strVal := hex.EncodeToString(bin)
+			val, err = strconv.ParseUint(strVal, 16, 64)
+			if err != nil {
+				return nil, sql.InRange, err
+			}
+		}
+	case (IsEnum(origType) || IsSet(origType)) && IsText(convType):
+		val, _, err = ConvertToCollatedString(ctx, val, origType)
+		if err != nil {
+			return nil, sql.InRange, err
+		}
+	case IsTime(origType):
+		dtType, ok := origType.(sql.DatetimeType)
+		if !ok {
+			return nil, sql.InRange, sql.ErrInvalidType.New(val)
+		}
+		timeVal, ok := val.(time.Time)
+		if !ok {
+			return nil, sql.InRange, sql.ErrInvalidType.New(val)
+		}
+		switch {
+		case IsInteger(convType) || IsFloat(convType):
+			val, err = dtType.ToFloat64(timeVal)
+		case IsDecimal(convType):
+			val, err = dtType.ToDecimal(timeVal)
+		case IsText(convType):
+			val, err = dtType.ToString(timeVal)
+		}
+		if err != nil {
+			return nil, sql.InRange, err
+		}
+	case IsTimespan(origType):
+		timeType, ok := origType.(TimeType)
+		if !ok {
+			return nil, sql.InRange, sql.ErrInvalidType.New(val)
+		}
+		timeVal, ok := val.(Timespan)
+		if !ok {
+			return nil, sql.InRange, sql.ErrInvalidType.New(val)
+		}
+		switch {
+		case IsText(convType):
+			val, err = timeType.ToString(timeVal)
+		}
 		if err != nil {
 			return nil, sql.InRange, err
 		}
 	}
-	return convertedType.Convert(ctx, val)
+
+	return convType.Convert(ctx, val)
 }
 
 // ConvertOrTruncate converts the value |i| to type |t| and returns the converted value; if the value does not convert

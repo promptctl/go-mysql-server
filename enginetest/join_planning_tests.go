@@ -21,8 +21,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/src-d/go-errors.v1"
 
-	"github.com/dolthub/go-mysql-server/enginetest/scriptgen/setup"
+	"github.com/dolthub/go-mysql-server/enginetest/setup"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/plan"
@@ -40,8 +41,9 @@ type JoinPlanTest struct {
 	// order is a list of acceptable join plan orders.
 	// used for statistics test plans that are unlikely but otherwise
 	// cause flakes in CI for lack of seed control.
-	order [][]string
-	skip  bool
+	order       [][]string
+	expectedErr *errors.Kind
+	skip        bool
 }
 
 type joinPlanScript struct {
@@ -51,6 +53,27 @@ type joinPlanScript struct {
 }
 
 var JoinPlanningTests = []joinPlanScript{
+	{
+		name: "reversed merge join with NULL keys",
+		setup: []string{
+			"create table xy (x int primary key, y int, index y_idx(y));",
+			"create table ab (a int primary key, b int, index b_idx(b));",
+			"insert into xy values (1, null), (2, 1), (3, 2), (4, 3);",
+			"insert into ab values (1, null), (2, 2), (3, 3), (4, 4);",
+		},
+		tests: []JoinPlanTest{
+			{
+				q:     "select /*+ JOIN_ORDER(xy, ab) MERGE_JOIN(xy, ab) */ x, a from xy join ab on y = b order by y desc",
+				types: []plan.JoinType{plan.JoinTypeMerge},
+				exp:   []sql.Row{{4, 3}, {3, 2}},
+			},
+			{
+				q:     "select /*+ JOIN_ORDER(xy, ab) MERGE_JOIN(xy, ab) */ x, a from xy left join ab on y = b order by y desc",
+				types: []plan.JoinType{plan.JoinTypeLeftOuterMerge},
+				exp:   []sql.Row{{4, 3}, {3, 2}, {2, nil}, {1, nil}},
+			},
+		},
+	},
 	{
 		// https://github.com/dolthub/dolt/issues/9977
 		name: "no filter pushdown through anti join",
@@ -68,7 +91,7 @@ var JoinPlanningTests = []joinPlanScript{
 			},
 			{
 				q:     "select * from xy where x > 0 and x not in (select 999) and x in (select 888 union select 777)",
-				types: []plan.JoinType{plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{},
 			},
 		},
@@ -97,7 +120,11 @@ var JoinPlanningTests = []joinPlanScript{
 		},
 		tests: []JoinPlanTest{
 			{
-				q:     "select count(t.*) from information_schema.columns c join information_schema.tables t on `t`.`TABLE_NAME` = `c`.`TABLE_NAME`",
+				q:           "select count(t.*) from information_schema.columns c join information_schema.tables t on `t`.`TABLE_NAME` = `c`.`TABLE_NAME`",
+				expectedErr: sql.ErrSyntaxError,
+			},
+			{
+				q:     "select count(*) from information_schema.columns c join information_schema.tables t on `t`.`TABLE_NAME` = `c`.`TABLE_NAME`",
 				types: []plan.JoinType{plan.JoinTypeHash},
 				exp:   []sql.Row{{734}},
 			},
@@ -282,7 +309,7 @@ var JoinPlanningTests = []joinPlanScript{
 			{
 				// When primary table is much larger, doing many lookups is expensive: prefer merge
 				q:     "select /*+ JOIN_ORDER(rs, xy) */ * from rs join xy on x = r order by 1,3",
-				types: []plan.JoinType{plan.JoinTypeLookup},
+				types: []plan.JoinType{plan.JoinTypeMerge},
 				exp:   []sql.Row{{0, 0, 0, 8}, {2, 3, 2, 1}, {3, 0, 3, 7}, {4, 8, 4, 0}, {5, 4, 5, 4}},
 			},
 			{
@@ -438,18 +465,17 @@ var JoinPlanningTests = []joinPlanScript{
 			},
 			{
 				q:     "select * from xy where x not in (select u from uv where u not in (select a from ab where a not in (select r from rs where r = 1))) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeLeftOuterHashExcludeNulls, plan.JoinTypeLeftOuterHashExcludeNulls, plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterHashExcludeNulls, plan.JoinTypeLeftOuterHashExcludeNulls, plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{0, 2}, {2, 1}, {3, 3}},
 			},
 			{
 				q:     "select * from xy where x != (select r from rs where r = 1) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{0, 2}, {2, 1}, {3, 3}},
 			},
 			{
-				// anti join will be cross-join-right, then converted to inner join when filters are pushed down, be passed non-nil parent row
 				q:     "select x,a from ab, (select * from xy where x != (select r from rs where r = 1) order by 1) sq where x = 2 and b = 2 order by 1,2;",
-				types: []plan.JoinType{plan.JoinTypeInner, plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeCrossHash, plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{2, 0}, {2, 1}, {2, 2}},
 			},
 			{
@@ -464,7 +490,7 @@ select * from uv where u > (
   order by 1 limit 1
 )
 order by 1;`,
-				types: []plan.JoinType{plan.JoinTypeSemi, plan.JoinTypeCrossHash, plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeSemi, plan.JoinTypeCrossHash, plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{1, 1}, {2, 2}, {3, 2}},
 			},
 			{
@@ -476,13 +502,13 @@ order by 1;`,
 			{
 				// order by will be discarded
 				q:     "select * from xy where x != (select r from rs where r = 1 order by 1) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{0, 2}, {2, 1}, {3, 3}},
 			},
 			{
 				// limit prevents scope merging
 				q:     "select * from xy where x != (select r from rs where r = 1 limit 1) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{0, 2}, {2, 1}, {3, 3}},
 			},
 			{
@@ -557,17 +583,17 @@ order by 1;`,
 		tests: []JoinPlanTest{
 			{
 				q:     "select * from xy where y-1 = (select u from uv where u = 4);",
-				types: []plan.JoinType{plan.JoinTypeSemi},
+				types: []plan.JoinType{plan.JoinTypeInner},
 				exp:   []sql.Row{},
 			},
 			{
 				q:     "select * from xy where x = 1 and x != (select u from uv where u = 4);",
-				types: []plan.JoinType{plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{1, 0}},
 			},
 			{
 				q:     "select * from xy where x = 1 and x not in (select u from uv where u = 4);",
-				types: []plan.JoinType{plan.JoinTypeLeftOuter},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{1, 0}},
 			},
 			{
@@ -607,22 +633,22 @@ HAVING count(v) >= 1)`,
 			},
 			{
 				q:     "select * from xy where y-1 = (select u from uv where v = 2 order by 1 limit 1);",
-				types: []plan.JoinType{plan.JoinTypeHash},
+				types: []plan.JoinType{plan.JoinTypeInner},
 				exp:   []sql.Row{{3, 3}},
 			},
 			{
 				q:     "select * from xy where x != (select u from uv where v = 2 order by 1 limit 1) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeLeftOuterMerge},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{0, 2}, {1, 0}, {3, 3}},
 			},
 			{
 				q:     "select * from xy where x != (select distinct u from uv where v = 2 order by 1 limit 1) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeLeftOuterMerge},
+				types: []plan.JoinType{plan.JoinTypeLeftOuterExcludeNulls},
 				exp:   []sql.Row{{0, 2}, {1, 0}, {3, 3}},
 			},
 			{
 				q:     "select * from xy where (x,y+1) = (select u,v from uv where v = 2 order by 1 limit 1) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeHash},
+				types: []plan.JoinType{plan.JoinTypeInner},
 				exp:   []sql.Row{{2, 1}},
 			},
 			{
@@ -721,27 +747,27 @@ FROM xy
 		tests: []JoinPlanTest{
 			{
 				q:     "select /*+ LOOKUP_JOIN(uv, xy) */ * from xy where y >= (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{0, 2}, {3, 3}},
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(uv, xy) */ * from xy where x <= (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{0, 2}, {1, 0}, {2, 1}},
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(uv, xy) */ * from xy where x < (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{0, 2}, {1, 0}},
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(uv,xy) */ * from xy where x > (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{3, 3}},
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(uv, uv_1) */ * from uv where v <=> (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{2, 2}, {3, 2}},
 			},
 		},
@@ -866,17 +892,17 @@ where u in (select * from rec);`,
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(xy,uv) */ * from xy where x < (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{0, 2}, {1, 0}},
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(xy,uv) */ * from xy where x > (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{3, 3}},
 			},
 			{
 				q:     "select /*+ LOOKUP_JOIN(uv, uv_1) */ * from uv where v <=> (select u from uv where u = 2) order by 1;",
-				types: []plan.JoinType{plan.JoinTypeSemiLookup},
+				types: []plan.JoinType{plan.JoinTypeSemi},
 				exp:   []sql.Row{{2, 2}, {3, 2}},
 			},
 		},
@@ -1115,7 +1141,7 @@ from xy a
 join uv b on a.x = b.u
 join xy c on a.x = c.x
 join uv d on d.u = c.x`,
-				types: []plan.JoinType{plan.JoinTypeLookup, plan.JoinTypeHash, plan.JoinTypeMerge},
+				types: []plan.JoinType{plan.JoinTypeHash, plan.JoinTypeMerge, plan.JoinTypeLookup},
 				order: [][]string{{"a", "b", "c", "d"}},
 			},
 			{
@@ -1850,6 +1876,8 @@ func TestJoinPlanning(t *testing.T, harness Harness) {
 	runJoinPlanningTests(t, harness, JoinPlanningTests)
 }
 
+// runJoinPlanningTests runs each join planning script in |tests| against
+// |harness| and verifies its expected plan, results, or error.
 func runJoinPlanningTests(t *testing.T, harness Harness, tests []joinPlanScript) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1859,9 +1887,13 @@ func runJoinPlanningTests(t *testing.T, harness Harness, tests []joinPlanScript)
 				}
 			}
 			harness.Setup([]setup.SetupScript{setup.MydbData[0], tt.setup})
-			e := mustNewEngine(t, harness)
+			e := MustNewEngine(t, harness)
 			defer e.Close()
 			for _, tt := range tt.tests {
+				if tt.expectedErr != nil {
+					AssertErr(t, e, harness, tt.q, nil, tt.expectedErr)
+					continue
+				}
 				if tt.types != nil {
 					evalJoinTypeTest(t, harness, e, tt.q, tt.types, tt.skip)
 				}
@@ -1875,7 +1907,7 @@ func runJoinPlanningTests(t *testing.T, harness Harness, tests []joinPlanScript)
 					evalJoinCorrectness(t, harness, e, tt.q, tt.q, tt.exp, tt.skip)
 				}
 				if tt.order != nil {
-					evalJoinOrder(t, harness, e, tt.q, tt.order, tt.skip)
+					evalJoinOrder(t, harness, e, tt.q, tt.order)
 				}
 			}
 		})
@@ -1893,7 +1925,7 @@ func evalJoinTypeTest(t *testing.T, harness Harness, e QueryEngine, query string
 		a, err := analyzeQuery(ctx, e, query)
 		require.NoError(t, err)
 
-		jts := collectJoinTypes(a)
+		jts := collectJoinTypes(ctx, a)
 		var exp []string
 		for _, t := range types {
 			exp = append(exp, t.String())
@@ -1902,7 +1934,7 @@ func evalJoinTypeTest(t *testing.T, harness Harness, e QueryEngine, query string
 		for _, t := range jts {
 			cmp = append(cmp, t.String())
 		}
-		require.Equal(t, exp, cmp, fmt.Sprintf("unexpected plan:\n%s", sql.DebugString(a)))
+		require.Equal(t, exp, cmp, fmt.Sprintf("unexpected plan:\n%s", sql.DebugString(ctx, a)))
 	})
 }
 
@@ -1938,12 +1970,12 @@ func evalMergeCmpTest(t *testing.T, harness Harness, e QueryEngine, tt JoinPlanT
 		require.NoError(t, err)
 
 		// consider making this a string too
-		compares := collectMergeCompares(a)
+		compares := collectMergeCompares(ctx, a)
 		var cmp []string
 		for _, i := range compares {
 			cmp = append(cmp, i.String())
 		}
-		require.Equal(t, tt.mergeCompares, cmp, fmt.Sprintf("unexpected plan:\n%s", sql.DebugString(a)))
+		require.Equal(t, tt.mergeCompares, cmp, fmt.Sprintf("unexpected plan:\n%s", sql.DebugString(ctx, a)))
 	})
 }
 
@@ -1959,7 +1991,7 @@ func evalIndexTest(t *testing.T, harness Harness, e QueryEngine, q string, index
 		a, err := analyzeQuery(ctx, e, q)
 		require.NoError(t, err)
 
-		idxs := collectIndexes(a)
+		idxs := collectIndexes(ctx, a)
 		var exp []string
 		for _, i := range indexes {
 			exp = append(exp, i)
@@ -1968,37 +2000,37 @@ func evalIndexTest(t *testing.T, harness Harness, e QueryEngine, q string, index
 		for _, i := range idxs {
 			cmp = append(cmp, strings.ToLower(i.ID()))
 		}
-		require.Equal(t, exp, cmp, fmt.Sprintf("unexpected plan:\n%s", sql.DebugString(a)))
+		require.Equal(t, exp, cmp, fmt.Sprintf("unexpected plan:\n%s", sql.DebugString(ctx, a)))
 	})
 }
 
 func evalJoinCorrectness(t *testing.T, harness Harness, e QueryEngine, name, q string, exp []sql.Row, skip bool) {
-	if skip {
-		t.Skip()
-	} else {
-		t.Run(name, func(t *testing.T) {
-			ctx := NewContext(harness)
-			ctx = ctx.WithQuery(q)
+	t.Run(name, func(t *testing.T) {
+		if skip {
+			t.Skip()
+		}
 
-			sch, iter, _, err := e.QueryWithBindings(ctx, q, nil, nil, nil)
-			require.NoError(t, err, "Unexpected error for query %s: %s", q, err)
+		ctx := NewContext(harness)
+		ctx = ctx.WithQuery(q)
 
-			rows, err := sql.RowIterToRows(ctx, iter)
-			require.NoError(t, err, "Unexpected error for query %s: %s", q, err)
+		sch, iter, _, err := e.QueryWithBindings(ctx, q, nil, nil, nil)
+		require.NoError(t, err, "Unexpected error for query %s: %s", q, err)
 
-			if exp != nil {
-				CheckResults(ctx, t, harness, exp, nil, sch, rows, q, e)
-			}
+		rows, err := sql.RowIterToRows(ctx, iter)
+		require.NoError(t, err, "Unexpected error for query %s: %s", q, err)
 
-			require.Equal(t, 0, ctx.Memory.NumCaches())
-			validateEngine(t, ctx, harness, e)
-		})
-	}
+		if exp != nil {
+			CheckResults(ctx, t, harness, exp, nil, sch, rows, q, e)
+		}
+
+		require.Equal(t, 0, ctx.Memory.NumCaches())
+		validateEngine(t, ctx, harness, e)
+	})
 }
 
-func collectJoinTypes(n sql.Node) []plan.JoinType {
+func collectJoinTypes(ctx *sql.Context, n sql.Node) []plan.JoinType {
 	var types []plan.JoinType
-	transform.InspectWithOpaque(n, func(n sql.Node) bool {
+	transform.InspectWithOpaque(ctx, n, func(ctx *sql.Context, n sql.Node) bool {
 		if n == nil {
 			return true
 		}
@@ -2009,12 +2041,12 @@ func collectJoinTypes(n sql.Node) []plan.JoinType {
 
 		if ex, ok := n.(sql.Expressioner); ok {
 			for _, e := range ex.Expressions() {
-				transform.InspectExpr(e, func(e sql.Expression) bool {
+				transform.InspectExpr(ctx, e, func(ctx *sql.Context, e sql.Expression) bool {
 					sq, ok := e.(*plan.Subquery)
 					if !ok {
 						return false
 					}
-					types = append(types, collectJoinTypes(sq.Query)...)
+					types = append(types, collectJoinTypes(ctx, sq.Query)...)
 					return false
 				})
 			}
@@ -2024,21 +2056,21 @@ func collectJoinTypes(n sql.Node) []plan.JoinType {
 	return types
 }
 
-func collectMergeCompares(n sql.Node) []sql.Expression {
+func collectMergeCompares(ctx *sql.Context, n sql.Node) []sql.Expression {
 	var compares []sql.Expression
-	transform.InspectWithOpaque(n, func(n sql.Node) bool {
+	transform.InspectWithOpaque(ctx, n, func(ctx *sql.Context, n sql.Node) bool {
 		if n == nil {
 			return true
 		}
 
 		if ex, ok := n.(sql.Expressioner); ok {
 			for _, e := range ex.Expressions() {
-				transform.InspectExpr(e, func(e sql.Expression) bool {
+				transform.InspectExpr(ctx, e, func(ctx *sql.Context, e sql.Expression) bool {
 					sq, ok := e.(*plan.Subquery)
 					if !ok {
 						return false
 					}
-					compares = append(compares, collectMergeCompares(sq.Query)...)
+					compares = append(compares, collectMergeCompares(ctx, sq.Query)...)
 					return false
 				})
 			}
@@ -2052,15 +2084,15 @@ func collectMergeCompares(n sql.Node) []sql.Expression {
 			return true
 		}
 
-		compares = append(compares, expression.SplitConjunction(join.JoinCond())[0])
+		compares = append(compares, expression.SplitConjunction(ctx, join.JoinCond())[0])
 		return true
 	})
 	return compares
 }
 
-func collectIndexes(n sql.Node) []sql.Index {
+func collectIndexes(ctx *sql.Context, n sql.Node) []sql.Index {
 	var indexes []sql.Index
-	transform.InspectWithOpaque(n, func(n sql.Node) bool {
+	transform.InspectWithOpaque(ctx, n, func(ctx *sql.Context, n sql.Node) bool {
 		if n == nil {
 			return true
 		}
@@ -2072,12 +2104,12 @@ func collectIndexes(n sql.Node) []sql.Index {
 
 		if ex, ok := n.(sql.Expressioner); ok {
 			for _, e := range ex.Expressions() {
-				transform.InspectExpr(e, func(e sql.Expression) bool {
+				transform.InspectExpr(ctx, e, func(ctx *sql.Context, e sql.Expression) bool {
 					sq, ok := e.(*plan.Subquery)
 					if !ok {
 						return false
 					}
-					indexes = append(indexes, collectIndexes(sq.Query)...)
+					indexes = append(indexes, collectIndexes(ctx, sq.Query)...)
 					return false
 				})
 			}
@@ -2087,7 +2119,7 @@ func collectIndexes(n sql.Node) []sql.Index {
 	return indexes
 }
 
-func evalJoinOrder(t *testing.T, harness Harness, e QueryEngine, q string, exp [][]string, skipOld bool) {
+func evalJoinOrder(t *testing.T, harness Harness, e QueryEngine, q string, exp [][]string) {
 	t.Run(q+" join order", func(t *testing.T) {
 		ctx := NewContext(harness)
 		ctx = ctx.WithQuery(q)
@@ -2101,7 +2133,8 @@ func evalJoinOrder(t *testing.T, harness Harness, e QueryEngine, q string, exp [
 				return
 			}
 		}
-		assert.Failf(t, "expected order %s found '%s'\ndetail:\n%s", fmt.Sprintf("%#v", exp), strings.Join(cmp, ","), sql.DebugString(a))
+		msg := fmt.Sprintf("expected order %#v found '%s'\ndetail:\n%s", exp, strings.Join(cmp, ","), sql.DebugString(ctx, a))
+		assert.Fail(t, msg)
 	})
 }
 

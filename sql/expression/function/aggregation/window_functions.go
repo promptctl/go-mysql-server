@@ -21,6 +21,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/sorters"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
@@ -34,82 +35,72 @@ var _ sql.WindowFunction = (*CountAgg)(nil)
 var _ sql.WindowFunction = (*GroupConcatAgg)(nil)
 var _ sql.WindowFunction = (*WindowedJSONArrayAgg)(nil)
 var _ sql.WindowFunction = (*WindowedJSONObjectAgg)(nil)
+var _ sql.WindowFunction = (*StdDevPopAgg)(nil)
+var _ sql.WindowFunction = (*VarSampAgg)(nil)
 
 var _ sql.WindowFunction = (*PercentRank)(nil)
 var _ sql.WindowFunction = (*RowNumber)(nil)
 var _ sql.WindowFunction = (*Lag)(nil)
 var _ sql.WindowFunction = (*Lead)(nil)
 
-type AnyValueAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+type baseWindowFunction struct {
+	expr    sql.Expression
+	framer  sql.WindowFramer
+	orderBy []sql.Expression
 }
 
-func NewAnyValueAgg(e sql.Expression) *AnyValueAgg {
-	return &AnyValueAgg{
+func newBaseWindowFunction(e sql.Expression) baseWindowFunction {
+	return baseWindowFunction{
 		expr: e,
 	}
 }
 
-func (a *AnyValueAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
-	na := *a
+// configureWindow applies an explicit frame or retains the ordering for the default frame.
+func (b *baseWindowFunction) configureWindow(w *sql.WindowDefinition) error {
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		na.framer = framer
+		b.framer = framer
+		return nil
 	}
-	return &na, nil
-}
-
-func (a *AnyValueAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *AnyValueAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
+	if w.OrderBy != nil {
+		b.orderBy = w.OrderBy.ToExpressions()
 	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
-}
-
-func (a *AnyValueAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	a.Dispose()
 	return nil
 }
 
-func (a *AnyValueAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	for i := interval.Start; i < interval.End; i++ {
-		row := buf[i]
-		v, err := a.expr.Eval(ctx, row)
-		if err != nil {
-			return nil, err
-		}
-		return v, nil
+func (b *baseWindowFunction) DefaultFramer() sql.WindowFramer {
+	if b.framer != nil {
+		return b.framer
 	}
-	return nil, nil
+
+	if len(b.orderBy) == 0 {
+		return NewPartitionFramer()
+	}
+
+	return NewUnboundedPrecedingToPeerGroupFramer(b.orderBy)
 }
 
 type SumAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 	// use prefix sums to quickly calculate arbitrary frame sum within partition
 	prefixSum      []float64
+	nullCnt        []int
 	partitionStart int
 	partitionEnd   int
 }
 
 func NewSumAgg(e sql.Expression) *SumAgg {
 	return &SumAgg{
-		partitionStart: -1,
-		partitionEnd:   -1,
-		expr:           e,
+		partitionStart:     -1,
+		partitionEnd:       -1,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (a *SumAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *SumAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -117,27 +108,23 @@ func (a *SumAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error)
 			return nil, err
 		}
 		na.framer = framer
+		return &na, nil
+	}
+	if w.OrderBy != nil {
+		na.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &na, nil
 }
 
-func (a *SumAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *SumAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (a *SumAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
 }
 
 func (a *SumAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
 	a.partitionStart, a.partitionEnd = interval.Start, interval.End
-	a.Dispose()
+	a.Dispose(ctx)
 	var err error
-	a.prefixSum, _, err = floatPrefixSum(ctx, interval, buf, a.expr)
+	a.prefixSum, a.nullCnt, err = floatPrefixSum(ctx, interval, buf, a.expr)
 	return err
 }
 
@@ -146,7 +133,8 @@ func (a *SumAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
 }
 
 func (a *SumAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	if interval.End-interval.Start < 1 {
+	// SUM returns NULL when the frame has no non-NULL values.
+	if computeNonNullCount(interval, a.partitionStart, a.nullCnt) == 0 {
 		return nil, nil
 	}
 	return computePrefixSum(interval, a.partitionStart, a.prefixSum), nil
@@ -163,10 +151,15 @@ func floatPrefixSum(ctx *sql.Context, interval sql.WindowInterval, buf sql.Windo
 		if err != nil {
 			continue
 		}
+		if v == nil {
+			nullCnt += 1
+			sums[i] = last
+			nulls[i] = nullCnt
+			continue
+		}
 		val, _, err := types.Float64.Convert(ctx, v)
 		if err != nil || val == nil {
 			val = float64(0)
-			nullCnt += 1
 		}
 		last += val.(float64)
 		sums[i] = last
@@ -175,23 +168,34 @@ func floatPrefixSum(ctx *sql.Context, interval sql.WindowInterval, buf sql.Windo
 	return sums, nulls, nil
 }
 
+// computePrefixSum returns the sum of the values in the non-excluded rows of |interval|, given the partition's
+// |prefixSum| array.
 func computePrefixSum(interval sql.WindowInterval, partitionStart int, prefixSum []float64) float64 {
-	startIdx := interval.Start - partitionStart - 1
-	endIdx := interval.End - partitionStart - 1
-
 	var sum float64
-	if endIdx >= 0 {
-		sum = prefixSum[endIdx]
-	}
-	if startIdx >= 0 {
-		sum -= prefixSum[startIdx]
+	for segment := range interval.Segments() {
+		sum += prefixSum[segment.End-partitionStart-1]
+		if startIdx := segment.Start - partitionStart - 1; startIdx >= 0 {
+			sum -= prefixSum[startIdx]
+		}
 	}
 	return sum
 }
 
+// computeNonNullCount returns the number of non-excluded rows in |interval| with non-NULL values, given the
+// partition's prefix |nullCnt| array.
+func computeNonNullCount(interval sql.WindowInterval, partitionStart int, nullCnt []int) int {
+	var nonNullCnt int
+	for segment := range interval.Segments() {
+		nonNullCnt += segment.End - segment.Start - nullCnt[segment.End-partitionStart-1]
+		if startIdx := segment.Start - partitionStart - 1; startIdx >= 0 {
+			nonNullCnt += nullCnt[startIdx]
+		}
+	}
+	return nonNullCnt
+}
+
 type AvgAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 
 	// use prefix sums to quickly calculate arbitrary frame sum within partition
 	prefixSum []float64
@@ -205,11 +209,11 @@ type AvgAgg struct {
 
 func NewAvgAgg(e sql.Expression) *AvgAgg {
 	return &AvgAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (a *AvgAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *AvgAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -217,24 +221,20 @@ func (a *AvgAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error)
 			return nil, err
 		}
 		na.framer = framer
+		return &na, nil
+	}
+	if w.OrderBy != nil {
+		na.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &na, nil
 }
 
-func (a *AvgAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *AvgAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (a *AvgAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
 }
 
 func (a *AvgAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	a.partitionStart = interval.Start
 	a.partitionEnd = interval.End
 	var err error
@@ -247,58 +247,38 @@ func (a *AvgAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
 }
 
 func (a *AvgAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	startIdx := interval.Start - a.partitionStart - 1
-	endIdx := interval.End - a.partitionStart - 1
-
-	var nonNullCnt int
-	if endIdx >= 0 {
-		nonNullCnt += endIdx + 1
-		nonNullCnt -= a.nullCnt[endIdx]
-	}
-	if startIdx >= 0 {
-		nonNullCnt -= startIdx + 1
-		nonNullCnt += a.nullCnt[startIdx]
+	nonNullCnt := computeNonNullCount(interval, a.partitionStart, a.nullCnt)
+	// AVG returns NULL when the frame has no non-NULL values.
+	if nonNullCnt == 0 {
+		return nil, nil
 	}
 	return computePrefixSum(interval, a.partitionStart, a.prefixSum) / float64(nonNullCnt), nil
 }
 
 type BitAndAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 }
 
 func NewBitAndAgg(e sql.Expression) *BitAndAgg {
 	return &BitAndAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (b *BitAndAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (b *BitAndAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *b
-	if w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
+	if err := na.configureWindow(w); err != nil {
+		return nil, err
 	}
 	return &na, nil
 }
 
-func (b *BitAndAgg) Dispose() {
-	expression.Dispose(b.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (b *BitAndAgg) DefaultFramer() sql.WindowFramer {
-	if b.framer != nil {
-		return b.framer
-	}
-	return NewPartitionFramer()
+func (b *BitAndAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, b.expr)
 }
 
 func (b *BitAndAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	b.Dispose()
+	b.Dispose(ctx)
 	return nil
 }
 
@@ -308,7 +288,7 @@ func (b *BitAndAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
 
 func (b *BitAndAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
 	res := ^uint64(0) // bitwise not xor, so 0xffff...
-	for i := interval.Start; i < interval.End; i++ {
+	for i := range interval.Indices() {
 		row := buf[i]
 		v, err := b.expr.Eval(ctx, row)
 		if err != nil {
@@ -330,42 +310,29 @@ func (b *BitAndAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf s
 }
 
 type BitOrAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 }
 
 func NewBitOrAgg(e sql.Expression) *BitOrAgg {
 	return &BitOrAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (b *BitOrAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (b *BitOrAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *b
-	if w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
+	if err := na.configureWindow(w); err != nil {
+		return nil, err
 	}
 	return &na, nil
 }
 
-func (b *BitOrAgg) Dispose() {
-	expression.Dispose(b.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (b *BitOrAgg) DefaultFramer() sql.WindowFramer {
-	if b.framer != nil {
-		return b.framer
-	}
-	return NewPartitionFramer()
+func (b *BitOrAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, b.expr)
 }
 
 func (b *BitOrAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	b.Dispose()
+	b.Dispose(ctx)
 	return nil
 }
 
@@ -375,7 +342,7 @@ func (b *BitOrAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
 
 func (b *BitOrAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
 	var res uint64
-	for i := interval.Start; i < interval.End; i++ {
+	for i := range interval.Indices() {
 		row := buf[i]
 		v, err := b.expr.Eval(ctx, row)
 		if err != nil {
@@ -397,42 +364,29 @@ func (b *BitOrAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sq
 }
 
 type BitXorAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 }
 
 func NewBitXorAgg(e sql.Expression) *BitXorAgg {
 	return &BitXorAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (b *BitXorAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (b *BitXorAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *b
-	if w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
+	if err := na.configureWindow(w); err != nil {
+		return nil, err
 	}
 	return &na, nil
 }
 
-func (b *BitXorAgg) Dispose() {
-	expression.Dispose(b.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (b *BitXorAgg) DefaultFramer() sql.WindowFramer {
-	if b.framer != nil {
-		return b.framer
-	}
-	return NewPartitionFramer()
+func (b *BitXorAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, b.expr)
 }
 
 func (b *BitXorAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	b.Dispose()
+	b.Dispose(ctx)
 	return nil
 }
 
@@ -442,7 +396,7 @@ func (b *BitXorAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
 
 func (b *BitXorAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
 	var res uint64
-	for i := interval.Start; i < interval.End; i++ {
+	for i := range interval.Indices() {
 		row := buf[i]
 		v, err := b.expr.Eval(ctx, row)
 		if err != nil {
@@ -465,294 +419,16 @@ func (b *BitXorAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf s
 }
 
 type MaxAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 }
 
 func NewMaxAgg(e sql.Expression) *MaxAgg {
 	return &MaxAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (a *MaxAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
-	na := *a
-	if w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
-	}
-	return &na, nil
-}
-
-func (a *MaxAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewPartitionFramer
-func (a *MaxAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
-	}
-	return NewPartitionFramer()
-}
-
-func (a *MaxAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
-	return nil
-}
-
-func (a *MaxAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
-	panic("sliding window interface not implemented yet")
-}
-
-func (a *MaxAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) (interface{}, error) {
-	var max interface{}
-	for i := interval.Start; i < interval.End; i++ {
-		row := buffer[i]
-		v, err := a.expr.Eval(ctx, row)
-		if err != nil {
-			return nil, err
-		}
-
-		if v == nil {
-			continue
-		}
-
-		if max == nil {
-			max = v
-		}
-
-		cmp, err := a.expr.Type().Compare(ctx, v, max)
-		if err != nil {
-			return nil, err
-		}
-		if cmp == 1 {
-			max = v
-		}
-	}
-	return max, nil
-}
-
-type MinAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
-}
-
-func NewMinAgg(e sql.Expression) *MinAgg {
-	return &MinAgg{
-		expr: e,
-	}
-}
-
-func (a *MinAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
-	na := *a
-	if w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
-	}
-	return &na, nil
-}
-
-func (a *MinAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *MinAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
-}
-
-func (a *MinAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
-	return nil
-}
-
-func (a *MinAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
-	panic("sliding window interface not implemented yet")
-}
-
-func (a *MinAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	var min interface{}
-	for _, row := range buf[interval.Start:interval.End] {
-		v, err := a.expr.Eval(ctx, row)
-		if err != nil {
-			return nil, err
-		}
-
-		if v == nil {
-			continue
-		}
-
-		if min == nil {
-			min = v
-			continue
-		}
-
-		cmp, err := a.expr.Type().Compare(ctx, v, min)
-		if err != nil {
-			return nil, err
-		}
-		if cmp == -1 {
-			min = v
-		}
-	}
-	return min, nil
-}
-
-type LastAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
-}
-
-func NewLastAgg(e sql.Expression) *LastAgg {
-	return &LastAgg{
-		expr: e,
-	}
-}
-
-func (a *LastAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
-	na := *a
-	if w != nil && w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
-	}
-	return &na, nil
-}
-
-func (a *LastAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *LastAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
-}
-
-func (a *LastAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
-	return nil
-}
-
-func (a *LastAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
-	panic("sliding window interface not implemented yet")
-}
-
-func (a *LastAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) (interface{}, error) {
-	if interval.End-interval.Start < 1 {
-		return nil, nil
-	}
-	row := buffer[interval.End-1]
-	v, err := a.expr.Eval(ctx, row)
-	if err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-type FirstAgg struct {
-	expr           sql.Expression
-	framer         sql.WindowFramer
-	partitionStart int
-	partitionEnd   int
-}
-
-func NewFirstAgg(e sql.Expression) *FirstAgg {
-	return &FirstAgg{
-		expr: e,
-	}
-}
-
-func (a *FirstAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
-	na := *a
-	if w.Frame != nil {
-		framer, err := w.Frame.NewFramer(w)
-		if err != nil {
-			return nil, err
-		}
-		na.framer = framer
-	}
-	return &na, nil
-}
-
-func (a *FirstAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *FirstAgg) DefaultFramer() sql.WindowFramer {
-	if a.framer != nil {
-		return a.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
-}
-
-func (a *FirstAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
-	a.partitionStart, a.partitionEnd = interval.Start, interval.End
-	return nil
-}
-
-func (a *FirstAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
-	panic("sliding window interface not implemented yet")
-}
-
-func (a *FirstAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) (interface{}, error) {
-	if interval.End-interval.Start < 1 {
-		return nil, nil
-	}
-	row := buffer[interval.Start]
-	v, err := a.expr.Eval(ctx, row)
-	if err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-type CountAgg struct {
-	expr      sql.Expression
-	framer    sql.WindowFramer
-	prefixSum []float64
-	orderBy   []sql.Expression
-	peerGroup sql.WindowInterval
-
-	pos            int
-	partitionStart int
-	partitionEnd   int
-}
-
-func NewCountAgg(e sql.Expression) *CountAgg {
-	return &CountAgg{
-		partitionStart: -1,
-		partitionEnd:   -1,
-		expr:           e,
-	}
-}
-
-func NewCountDistinctAgg(e sql.Expression) *CountAgg {
-	e = expression.NewDistinctExpression(e)
-	return &CountAgg{
-		partitionStart: -1,
-		partitionEnd:   -1,
-		expr:           e,
-	}
-}
-
-func (a *CountAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *MaxAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -768,31 +444,299 @@ func (a *CountAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, erro
 	return &na, nil
 }
 
-func (a *CountAgg) Dispose() {
-	expression.Dispose(a.expr)
+func (a *MaxAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
 }
 
-// DefaultFramer returns a NewPartitionFramer
-func (a *CountAgg) DefaultFramer() sql.WindowFramer {
+func (a *MaxAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
+	a.Dispose(ctx)
+	return nil
+}
+
+func (a *MaxAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
+	panic("sliding window interface not implemented yet")
+}
+
+func (a *MaxAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) (interface{}, error) {
+	var max interface{}
+	for i := range interval.Indices() {
+		row := buffer[i]
+		v, err := a.expr.Eval(ctx, row)
+		if err != nil {
+			return nil, err
+		}
+
+		if v == nil {
+			continue
+		}
+
+		if max == nil {
+			max = v
+		}
+
+		cmp, err := a.expr.Type(ctx).Compare(ctx, v, max)
+		if err != nil {
+			return nil, err
+		}
+		if cmp == 1 {
+			max = v
+		}
+	}
+	return max, nil
+}
+
+type MinAgg struct {
+	baseWindowFunction
+}
+
+func NewMinAgg(e sql.Expression) *MinAgg {
+	return &MinAgg{
+		baseWindowFunction: newBaseWindowFunction(e),
+	}
+}
+
+func (a *MinAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
+	na := *a
+	if w.Frame != nil {
+		framer, err := w.Frame.NewFramer(w)
+		if err != nil {
+			return nil, err
+		}
+		na.framer = framer
+		return &na, nil
+	}
+	if w.OrderBy != nil {
+		na.orderBy = w.OrderBy.ToExpressions()
+	}
+	return &na, nil
+}
+
+func (a *MinAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
+}
+
+func (a *MinAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
+	a.Dispose(ctx)
+	return nil
+}
+
+func (a *MinAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
+	panic("sliding window interface not implemented yet")
+}
+
+func (a *MinAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
+	var min interface{}
+	for i := range interval.Indices() {
+		v, err := a.expr.Eval(ctx, buf[i])
+		if err != nil {
+			return nil, err
+		}
+
+		if v == nil {
+			continue
+		}
+
+		if min == nil {
+			min = v
+			continue
+		}
+
+		cmp, err := a.expr.Type(ctx).Compare(ctx, v, min)
+		if err != nil {
+			return nil, err
+		}
+		if cmp == -1 {
+			min = v
+		}
+	}
+	return min, nil
+}
+
+type LastAgg struct {
+	expr   sql.Expression
+	framer sql.WindowFramer
+	values map[int]interface{}
+}
+
+func NewLastAgg(e sql.Expression) *LastAgg {
+	return &LastAgg{
+		expr: e,
+	}
+}
+
+func (a *LastAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
+	na := *a
+	if w != nil {
+		var framer sql.WindowFramer
+		var err error
+		if w.Frame != nil {
+			framer, err = w.Frame.NewFramer(w)
+		} else if len(w.OrderBy) > 0 {
+			framer = NewUnboundedPrecedingToPeerGroupFramer(w.OrderBy.ToExpressions())
+		}
+		if err != nil {
+			return nil, err
+		}
+		na.framer = framer
+	}
+	return &na, nil
+}
+
+func (a *LastAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
+}
+
+// DefaultFramer returns the configured frame or a cumulative ROWS frame for non-window projections.
+func (a *LastAgg) DefaultFramer() sql.WindowFramer {
 	if a.framer != nil {
 		return a.framer
 	}
+	return NewUnboundedPrecedingToCurrentRowFramer()
+}
 
-	if a.orderBy == nil || len(a.orderBy) < 1 {
-		return NewPartitionFramer()
+func (a *LastAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
+	a.Dispose(ctx)
+	clear(a.values)
+	return nil
+}
+
+func (a *LastAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
+	panic("sliding window interface not implemented yet")
+}
+
+func (a *LastAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) (interface{}, error) {
+	rowIdx, ok := interval.Last()
+	if !ok {
+		return nil, nil
 	}
+	if v, ok := a.values[rowIdx]; ok {
+		return v, nil
+	}
+	row := buffer[rowIdx]
+	v, err := a.expr.Eval(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	if a.values == nil {
+		a.values = make(map[int]interface{})
+	}
+	a.values[rowIdx] = v
+	return v, nil
+}
 
-	return &RangeUnboundedPrecedingToCurrentRowFramer{
-		rangeFramerBase{
-			orderBy:            a.orderBy[0],
-			unboundedPreceding: true,
-			endCurrentRow:      true,
-		},
+type FirstAgg struct {
+	expr           sql.Expression
+	framer         sql.WindowFramer
+	partitionStart int
+	partitionEnd   int
+	values         map[int]interface{}
+}
+
+func NewFirstAgg(e sql.Expression) *FirstAgg {
+	return &FirstAgg{
+		expr: e,
 	}
 }
 
+func (a *FirstAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
+	na := *a
+	if w.Frame != nil {
+		framer, err := w.Frame.NewFramer(w)
+		if err != nil {
+			return nil, err
+		}
+		na.framer = framer
+	}
+	return &na, nil
+}
+
+func (a *FirstAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
+}
+
+// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
+func (a *FirstAgg) DefaultFramer() sql.WindowFramer {
+	if a.framer != nil {
+		return a.framer
+	}
+	return NewUnboundedPrecedingToCurrentRowFramer()
+}
+
+func (a *FirstAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
+	a.Dispose(ctx)
+	a.partitionStart, a.partitionEnd = interval.Start, interval.End
+	clear(a.values)
+	return nil
+}
+
+func (a *FirstAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
+	panic("sliding window interface not implemented yet")
+}
+
+func (a *FirstAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) (interface{}, error) {
+	rowIdx, ok := interval.Nth(0)
+	if !ok {
+		return nil, nil
+	}
+	if v, ok := a.values[rowIdx]; ok {
+		return v, nil
+	}
+	row := buffer[rowIdx]
+	v, err := a.expr.Eval(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	if a.values == nil {
+		a.values = make(map[int]interface{})
+	}
+	a.values[rowIdx] = v
+	return v, nil
+}
+
+type CountAgg struct {
+	baseWindowFunction
+	prefixSum []float64
+	peerGroup sql.WindowInterval
+
+	pos            int
+	partitionStart int
+	partitionEnd   int
+}
+
+func NewCountAgg(e sql.Expression) *CountAgg {
+	return &CountAgg{
+		partitionStart:     -1,
+		partitionEnd:       -1,
+		baseWindowFunction: newBaseWindowFunction(e),
+	}
+}
+
+func NewCountDistinctAgg(e sql.Expression) *CountAgg {
+	return NewCountAgg(expression.NewDistinctExpression(e))
+}
+
+func (a *CountAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
+	na := *a
+	if w.Frame != nil {
+		framer, err := w.Frame.NewFramer(w)
+		if err != nil {
+			return nil, err
+		}
+		na.framer = framer
+		return &na, nil
+	}
+	if w.OrderBy != nil {
+		na.orderBy = w.OrderBy.ToExpressions()
+	}
+	return &na, nil
+}
+
+func (a *CountAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
+}
+
 func (a *CountAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	a.partitionStart, a.partitionEnd = interval.Start, interval.End
 	a.pos = a.partitionStart
 	a.peerGroup = sql.WindowInterval{}
@@ -810,7 +754,7 @@ func (a *CountAgg) NewSlidingFrameInterval(added, dropped sql.WindowInterval) {
 
 func (a *CountAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
 	a.pos++
-	return int64(computePrefixSum(sql.WindowInterval{Start: interval.Start, End: interval.End}, a.partitionStart, a.prefixSum)), nil
+	return int64(computePrefixSum(interval, a.partitionStart, a.prefixSum)), nil
 }
 
 func countPrefixSum(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer, expr sql.Expression) ([]float64, error) {
@@ -857,7 +801,7 @@ func NewGroupConcatAgg(gc *GroupConcat) *GroupConcatAgg {
 	}
 }
 
-func (a *GroupConcatAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *GroupConcatAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -869,8 +813,8 @@ func (a *GroupConcatAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction
 	return &na, nil
 }
 
-func (a *GroupConcatAgg) Dispose() {
-	expression.Dispose(a.gc)
+func (a *GroupConcatAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.gc)
 }
 
 // DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
@@ -882,7 +826,7 @@ func (a *GroupConcatAgg) DefaultFramer() sql.WindowFramer {
 }
 
 func (a *GroupConcatAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	var err error
 	a.rows, a.distinct, err = a.filterToDistinct(ctx, buf[interval.Start:interval.End])
 	return err
@@ -900,16 +844,13 @@ func (a *GroupConcatAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, 
 	}
 
 	// Execute the order operation if it exists.
-	if a.gc.sf != nil {
-		sorter := &expression.Sorter{
-			SortFields: a.gc.sf,
-			Rows:       rows,
-			Ctx:        ctx,
-		}
+	if a.gc.sortConditions != nil {
+		sorter := sorters.NewRowSorterWithRows(ctx, a.gc.sortConditions, rows)
 
 		sort.Stable(sorter)
-		if sorter.LastError != nil {
-			return nil, nil
+		err := sorter.GetError()
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -951,27 +892,13 @@ func (a *GroupConcatAgg) filterToDistinct(ctx *sql.Context, buf sql.WindowBuffer
 
 		a.gc.returnType = retType
 
-		// Skip if this is a null row
-		if evalRow == nil {
-			continue
-		}
-
-		var v interface{}
-		if retType == types.Blob {
-			v, _, err = types.Blob.Convert(ctx, evalRow[0])
-		} else {
-			v, _, err = types.LongText.Convert(ctx, evalRow[0])
-		}
-
+		vs, isNull, err := groupConcatValue(ctx, a.gc.selectExprs, evalRow, retType)
 		if err != nil {
 			return nil, nil, err
 		}
-
-		if v == nil {
+		if isNull {
 			continue
 		}
-
-		vs := v.(string)
 
 		// Get the current array of rows and the map
 		// Check if distinct is active if so look at and update our map
@@ -992,17 +919,16 @@ func (a *GroupConcatAgg) filterToDistinct(ctx *sql.Context, buf sql.WindowBuffer
 }
 
 type WindowedJSONArrayAgg struct {
-	expr   sql.Expression
-	framer sql.WindowFramer
+	baseWindowFunction
 }
 
 func NewJsonArrayAgg(expr sql.Expression) *WindowedJSONArrayAgg {
 	return &WindowedJSONArrayAgg{
-		expr: expr,
+		baseWindowFunction: newBaseWindowFunction(expr),
 	}
 }
 
-func (a *WindowedJSONArrayAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *WindowedJSONArrayAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -1010,21 +936,20 @@ func (a *WindowedJSONArrayAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFu
 			return nil, err
 		}
 		na.framer = framer
+		return &na, nil
+	}
+	if w.OrderBy != nil {
+		na.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &na, nil
 }
 
-func (a *WindowedJSONArrayAgg) Dispose() {
-	expression.Dispose(a.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (a *WindowedJSONArrayAgg) DefaultFramer() sql.WindowFramer {
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (a *WindowedJSONArrayAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
 }
 
 func (a *WindowedJSONArrayAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	return nil
 }
 
@@ -1041,9 +966,9 @@ func (a *WindowedJSONArrayAgg) Compute(ctx *sql.Context, interval sql.WindowInte
 }
 
 func (a *WindowedJSONArrayAgg) aggregateVals(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) ([]interface{}, error) {
-	vals := make([]interface{}, 0, interval.End-interval.Start)
-	for _, row := range buf[interval.Start:interval.End] {
-		v, err := a.expr.Eval(ctx, row)
+	vals := make([]interface{}, 0, interval.Len())
+	for i := range interval.Indices() {
+		v, err := a.expr.Eval(ctx, buf[i])
 		if err != nil {
 			return nil, err
 		}
@@ -1079,7 +1004,7 @@ func NewWindowedJSONObjectAgg(j *JSONObjectAgg) *WindowedJSONObjectAgg {
 	}
 }
 
-func (a *WindowedJSONObjectAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *WindowedJSONObjectAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -1091,8 +1016,8 @@ func (a *WindowedJSONObjectAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowF
 	return &na, nil
 }
 
-func (a *WindowedJSONObjectAgg) Dispose() {
-	expression.Dispose(a.j)
+func (a *WindowedJSONObjectAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.j)
 }
 
 // DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
@@ -1104,7 +1029,7 @@ func (a *WindowedJSONObjectAgg) DefaultFramer() sql.WindowFramer {
 }
 
 func (a *WindowedJSONObjectAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	var err error
 	a.vals, err = a.aggregateVals(ctx, interval, buf)
 	return err
@@ -1164,7 +1089,7 @@ func (a *WindowedJSONObjectAgg) aggregateVals(ctx *sql.Context, interval sql.Win
 }
 
 type RowNumber struct {
-	pos int
+	pos int64
 }
 
 func NewRowNumber() *RowNumber {
@@ -1173,11 +1098,11 @@ func NewRowNumber() *RowNumber {
 	}
 }
 
-func (a *RowNumber) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *RowNumber) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	return a, nil
 }
 
-func (a *RowNumber) Dispose() {
+func (a *RowNumber) Dispose(ctx *sql.Context) {
 	return
 }
 
@@ -1187,7 +1112,7 @@ func (a *RowNumber) DefaultFramer() sql.WindowFramer {
 }
 
 func (a *RowNumber) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	a.pos = 1
 	return nil
 }
@@ -1216,13 +1141,13 @@ type rankBase struct {
 	pos            int
 }
 
-func (a *rankBase) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *rankBase) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *a
 	na.orderBy = w.OrderBy.ToExpressions()
 	return &na, nil
 }
 
-func (a *rankBase) Dispose() {
+func (a *rankBase) Dispose(ctx *sql.Context) {
 	return
 }
 
@@ -1231,7 +1156,7 @@ func (a *rankBase) DefaultFramer() sql.WindowFramer {
 }
 
 func (a *rankBase) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	a.partitionStart, a.partitionEnd = interval.Start, interval.End
 	a.pos = a.partitionStart
 	a.peerGroup = sql.WindowInterval{}
@@ -1361,13 +1286,13 @@ func NewNTile(expr sql.Expression) *NTile {
 	}
 }
 
-func (n *NTile) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (n *NTile) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	na := *n
 	na.orderBy = w.OrderBy.ToExpressions()
 	return &na, nil
 }
 
-func (n *NTile) Dispose() {
+func (n *NTile) Dispose(ctx *sql.Context) {
 	return
 }
 
@@ -1376,7 +1301,7 @@ func (n *NTile) DefaultFramer() sql.WindowFramer {
 }
 
 func (n *NTile) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	n.Dispose()
+	n.Dispose(ctx)
 	if interval.End < interval.Start {
 		return nil
 	}
@@ -1385,14 +1310,15 @@ func (n *NTile) StartPartition(ctx *sql.Context, interval sql.WindowInterval, bu
 	if err != nil {
 		return err
 	}
-	numBucketsVal, _, err = types.Int64.Convert(ctx, numBucketsVal)
+	var inRange sql.ConvertInRange
+	numBucketsVal, inRange, err = types.Int64.Convert(ctx, numBucketsVal)
 	if err != nil {
-		numBucketsVal = uint64(0)
+		return err
 	}
 	if numBucketsVal == nil {
 		return sql.ErrInvalidArgument.New("NTILE")
 	}
-	if numBucketsVal.(int64) <= 0 {
+	if numBucketsVal.(int64) <= 0 || inRange != sql.InRange {
 		return sql.ErrInvalidArgument.New("NTILE")
 	}
 
@@ -1466,11 +1392,11 @@ type leadLagBase struct {
 	pos    int
 }
 
-func (a *leadLagBase) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (a *leadLagBase) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	return a, nil
 }
 
-func (a *leadLagBase) Dispose() {
+func (a *leadLagBase) Dispose(ctx *sql.Context) {
 	return
 }
 
@@ -1480,7 +1406,7 @@ func (a *leadLagBase) DefaultFramer() sql.WindowFramer {
 }
 
 func (a *leadLagBase) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buffer sql.WindowBuffer) error {
-	a.Dispose()
+	a.Dispose(ctx)
 	return nil
 }
 
@@ -1507,8 +1433,7 @@ func (a *leadLagBase) Compute(ctx *sql.Context, interval sql.WindowInterval, buf
 }
 
 type StdDevPopAgg struct {
-	expr           sql.Expression
-	framer         sql.WindowFramer
+	baseWindowFunction
 	prefixSum      []float64
 	nullCnt        []int
 	partitionStart int
@@ -1517,11 +1442,11 @@ type StdDevPopAgg struct {
 
 func NewStdDevPopAgg(e sql.Expression) *StdDevPopAgg {
 	return &StdDevPopAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (s *StdDevPopAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (s *StdDevPopAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	ns := *s
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -1529,24 +1454,20 @@ func (s *StdDevPopAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, 
 			return nil, err
 		}
 		ns.framer = framer
+		return &ns, nil
+	}
+	if w.OrderBy != nil {
+		ns.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &ns, nil
 }
 
-func (s *StdDevPopAgg) Dispose() {
-	expression.Dispose(s.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (s *StdDevPopAgg) DefaultFramer() sql.WindowFramer {
-	if s.framer != nil {
-		return s.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (s *StdDevPopAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, s.expr)
 }
 
 func (s *StdDevPopAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	s.Dispose()
+	s.Dispose(ctx)
 	s.partitionStart = interval.Start
 	s.partitionEnd = interval.End
 	var err error
@@ -1554,9 +1475,9 @@ func (s *StdDevPopAgg) StartPartition(ctx *sql.Context, interval sql.WindowInter
 	return err
 }
 
-func computeStd2(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer, expr sql.Expression, m float64) (float64, error) {
+func computeStd(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer, expr sql.Expression, m float64) (float64, error) {
 	var v float64
-	for i := interval.Start; i < interval.End; i++ {
+	for i := range interval.Indices() {
 		row := buf[i]
 		val, err := expr.Eval(ctx, row)
 		if err != nil {
@@ -1577,24 +1498,13 @@ func computeStd2(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBu
 }
 
 func (s *StdDevPopAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	startIdx := interval.Start - s.partitionStart - 1
-	endIdx := interval.End - s.partitionStart - 1
-
-	var nonNullCnt int
-	if endIdx >= 0 {
-		nonNullCnt += endIdx + 1
-		nonNullCnt -= s.nullCnt[endIdx]
-	}
-	if startIdx >= 0 {
-		nonNullCnt -= startIdx + 1
-		nonNullCnt += s.nullCnt[startIdx]
-	}
+	nonNullCnt := computeNonNullCount(interval, s.partitionStart, s.nullCnt)
 	if nonNullCnt == 0 {
 		return nil, nil
 	}
 
 	m := computePrefixSum(interval, s.partitionStart, s.prefixSum) / float64(nonNullCnt)
-	s2, err := computeStd2(ctx, interval, buf, s.expr, m)
+	s2, err := computeStd(ctx, interval, buf, s.expr, m)
 	if err != nil {
 		return nil, err
 	}
@@ -1603,8 +1513,7 @@ func (s *StdDevPopAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, bu
 }
 
 type StdDevSampAgg struct {
-	expr           sql.Expression
-	framer         sql.WindowFramer
+	baseWindowFunction
 	prefixSum      []float64
 	nullCnt        []int
 	partitionStart int
@@ -1613,11 +1522,11 @@ type StdDevSampAgg struct {
 
 func NewStdDevSampAgg(e sql.Expression) *StdDevSampAgg {
 	return &StdDevSampAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (s *StdDevSampAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (s *StdDevSampAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	ns := *s
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -1625,24 +1534,20 @@ func (s *StdDevSampAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction,
 			return nil, err
 		}
 		ns.framer = framer
+		return &ns, nil
+	}
+	if w.OrderBy != nil {
+		ns.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &ns, nil
 }
 
-func (s *StdDevSampAgg) Dispose() {
-	expression.Dispose(s.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (s *StdDevSampAgg) DefaultFramer() sql.WindowFramer {
-	if s.framer != nil {
-		return s.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (s *StdDevSampAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, s.expr)
 }
 
 func (s *StdDevSampAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	s.Dispose()
+	s.Dispose(ctx)
 	s.partitionStart = interval.Start
 	s.partitionEnd = interval.End
 	var err error
@@ -1651,24 +1556,13 @@ func (s *StdDevSampAgg) StartPartition(ctx *sql.Context, interval sql.WindowInte
 }
 
 func (s *StdDevSampAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	startIdx := interval.Start - s.partitionStart - 1
-	endIdx := interval.End - s.partitionStart - 1
-
-	var nonNullCnt int
-	if endIdx >= 0 {
-		nonNullCnt += endIdx + 1
-		nonNullCnt -= s.nullCnt[endIdx]
-	}
-	if startIdx >= 0 {
-		nonNullCnt -= startIdx + 1
-		nonNullCnt += s.nullCnt[startIdx]
-	}
+	nonNullCnt := computeNonNullCount(interval, s.partitionStart, s.nullCnt)
 	if nonNullCnt <= 1 {
 		return nil, nil
 	}
 
 	m := computePrefixSum(interval, s.partitionStart, s.prefixSum) / float64(nonNullCnt)
-	s2, err := computeStd2(ctx, interval, buf, s.expr, m)
+	s2, err := computeStd(ctx, interval, buf, s.expr, m)
 	if err != nil {
 		return nil, err
 	}
@@ -1677,8 +1571,7 @@ func (s *StdDevSampAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, b
 }
 
 type VarPopAgg struct {
-	expr           sql.Expression
-	framer         sql.WindowFramer
+	baseWindowFunction
 	prefixSum      []float64
 	nullCnt        []int
 	partitionStart int
@@ -1687,11 +1580,11 @@ type VarPopAgg struct {
 
 func NewVarPopAgg(e sql.Expression) *VarPopAgg {
 	return &VarPopAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (v *VarPopAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (v *VarPopAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	ns := *v
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -1699,24 +1592,20 @@ func (v *VarPopAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, err
 			return nil, err
 		}
 		ns.framer = framer
+		return &ns, nil
+	}
+	if w.OrderBy != nil {
+		ns.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &ns, nil
 }
 
-func (v *VarPopAgg) Dispose() {
-	expression.Dispose(v.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (v *VarPopAgg) DefaultFramer() sql.WindowFramer {
-	if v.framer != nil {
-		return v.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (v *VarPopAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, v.expr)
 }
 
 func (v *VarPopAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	v.Dispose()
+	v.Dispose(ctx)
 	v.partitionStart = interval.Start
 	v.partitionEnd = interval.End
 	var err error
@@ -1725,24 +1614,13 @@ func (v *VarPopAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval
 }
 
 func (v *VarPopAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	startIdx := interval.Start - v.partitionStart - 1
-	endIdx := interval.End - v.partitionStart - 1
-
-	var nonNullCnt int
-	if endIdx >= 0 {
-		nonNullCnt += endIdx + 1
-		nonNullCnt -= v.nullCnt[endIdx]
-	}
-	if startIdx >= 0 {
-		nonNullCnt -= startIdx + 1
-		nonNullCnt += v.nullCnt[startIdx]
-	}
+	nonNullCnt := computeNonNullCount(interval, v.partitionStart, v.nullCnt)
 	if nonNullCnt <= 0 {
 		return nil, nil
 	}
 
 	m := computePrefixSum(interval, v.partitionStart, v.prefixSum) / float64(nonNullCnt)
-	s2, err := computeStd2(ctx, interval, buf, v.expr, m)
+	s2, err := computeStd(ctx, interval, buf, v.expr, m)
 	if err != nil {
 		return nil, err
 	}
@@ -1751,8 +1629,7 @@ func (v *VarPopAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf s
 }
 
 type VarSampAgg struct {
-	expr           sql.Expression
-	framer         sql.WindowFramer
+	baseWindowFunction
 	prefixSum      []float64
 	nullCnt        []int
 	partitionStart int
@@ -1761,11 +1638,11 @@ type VarSampAgg struct {
 
 func NewVarSampAgg(e sql.Expression) *VarSampAgg {
 	return &VarSampAgg{
-		expr: e,
+		baseWindowFunction: newBaseWindowFunction(e),
 	}
 }
 
-func (v *VarSampAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, error) {
+func (v *VarSampAgg) WithWindow(ctx *sql.Context, w *sql.WindowDefinition) (sql.WindowFunction, error) {
 	ns := *v
 	if w.Frame != nil {
 		framer, err := w.Frame.NewFramer(w)
@@ -1773,24 +1650,20 @@ func (v *VarSampAgg) WithWindow(w *sql.WindowDefinition) (sql.WindowFunction, er
 			return nil, err
 		}
 		ns.framer = framer
+		return &ns, nil
+	}
+	if w.OrderBy != nil {
+		ns.orderBy = w.OrderBy.ToExpressions()
 	}
 	return &ns, nil
 }
 
-func (v *VarSampAgg) Dispose() {
-	expression.Dispose(v.expr)
-}
-
-// DefaultFramer returns a NewUnboundedPrecedingToCurrentRowFramer
-func (v *VarSampAgg) DefaultFramer() sql.WindowFramer {
-	if v.framer != nil {
-		return v.framer
-	}
-	return NewUnboundedPrecedingToCurrentRowFramer()
+func (v *VarSampAgg) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, v.expr)
 }
 
 func (v *VarSampAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) error {
-	v.Dispose()
+	v.Dispose(ctx)
 	v.partitionStart = interval.Start
 	v.partitionEnd = interval.End
 	var err error
@@ -1799,24 +1672,13 @@ func (v *VarSampAgg) StartPartition(ctx *sql.Context, interval sql.WindowInterva
 }
 
 func (v *VarSampAgg) Compute(ctx *sql.Context, interval sql.WindowInterval, buf sql.WindowBuffer) (interface{}, error) {
-	startIdx := interval.Start - v.partitionStart - 1
-	endIdx := interval.End - v.partitionStart - 1
-
-	var nonNullCnt int
-	if endIdx >= 0 {
-		nonNullCnt += endIdx + 1
-		nonNullCnt -= v.nullCnt[endIdx]
-	}
-	if startIdx >= 0 {
-		nonNullCnt -= startIdx + 1
-		nonNullCnt += v.nullCnt[startIdx]
-	}
+	nonNullCnt := computeNonNullCount(interval, v.partitionStart, v.nullCnt)
 	if nonNullCnt <= 1 {
 		return nil, nil
 	}
 
 	m := computePrefixSum(interval, v.partitionStart, v.prefixSum) / float64(nonNullCnt)
-	s2, err := computeStd2(ctx, interval, buf, v.expr, m)
+	s2, err := computeStd(ctx, interval, buf, v.expr, m)
 	if err != nil {
 		return nil, err
 	}

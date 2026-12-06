@@ -15,7 +15,11 @@
 package queries
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
 var JoinQueryTests = []QueryTest{
@@ -746,6 +750,10 @@ on w = 0;`,
 		Expected: []sql.Row{{"third", 1, "a", 4}, {"third", 1, "b", 2}, {"third", 1, "c", 0}},
 	},
 	{
+		Query:    "select * from othertable join foo.othertable where othertable.s2 = 'third'",
+		Expected: []sql.Row{{"third", 1, "a", 4}, {"third", 1, "b", 2}, {"third", 1, "c", 0}},
+	},
+	{
 		Query:    "select * from othertable join foo.othertable on mydb.othertable.s2 = 'third'",
 		Expected: []sql.Row{{"third", 1, "a", 4}, {"third", 1, "b", 2}, {"third", 1, "c", 0}},
 	},
@@ -1199,6 +1207,144 @@ var JoinScriptTests = []ScriptTest{
 		},
 	},
 	{
+		Name: "using join",
+		SetUpScript: []string{
+			"CREATE TABLE abcd (a INT, b INT, c INT, d INT);",
+			"INSERT INTO abcd VALUES (1, 1, 1, 1), (2, 2, 2, 2);",
+			"CREATE TABLE dxby (d INT, x INT, b INT, y INT);",
+			"INSERT INTO dxby VALUES (2, 2, 2, 2), (3, 3, 3, 3);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: "SELECT abcd.*, dxby.* FROM abcd INNER JOIN dxby USING (d, b);",
+				Expected: []sql.Row{
+					{2, 2, 2, 2, 2, 2, 2, 2},
+				},
+			},
+		},
+	},
+	{
+		Name: "joining on different types panics",
+		SetUpScript: []string{
+			"CREATE TABLE foo (a INT, b INT, c FLOAT, d FLOAT);",
+			"INSERT INTO foo VALUES  (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3);",
+			"CREATE TABLE bar (a INT, b FLOAT, c FLOAT, d INT);",
+			"INSERT INTO bar VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				// get field index error
+				Skip:           true,
+				Query:          "SELECT * FROM foo JOIN bar ON max(foo.c) < 2",
+				ExpectedErrStr: "invalid use of group function",
+			},
+			{
+				// SQLLogicTests incorrectly reports this as an error
+				Query: "SELECT * FROM foo NATURAL JOIN bar",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0},
+					{2, 2, 2.0, 2.0},
+					{3, 3, 3.0, 3.0},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo JOIN bar USING (b);",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3, 3.0, 3},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo JOIN bar USING (a, b);",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3.0, 3},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo JOIN bar USING (a, b, c);",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo JOIN bar ON foo.b = bar.b;",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1, 1.0, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2, 2.0, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3, 3.0, 3.0, 3},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo JOIN bar ON foo.a = bar.a AND foo.b = bar.b;",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1, 1.0, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2, 2.0, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3, 3.0, 3.0, 3},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo, bar WHERE foo.b = bar.b;",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1, 1.0, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2, 2.0, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3, 3.0, 3.0, 3},
+				},
+			},
+			{
+				Query: "SELECT * FROM foo, bar WHERE foo.a = bar.a AND foo.b = bar.b;",
+				Expected: []sql.Row{
+					{1, 1, 1.0, 1.0, 1, 1.0, 1.0, 1},
+					{2, 2, 2.0, 2.0, 2, 2.0, 2.0, 2},
+					{3, 3, 3.0, 3.0, 3, 3.0, 3.0, 3},
+				},
+			},
+		},
+	},
+	{
+		Name: "case insensitive join with using clause",
+		SetUpScript: []string{
+			"CREATE TABLE str1 (a INT PRIMARY KEY, s TEXT COLLATE utf8mb4_0900_ai_ci);",
+			"INSERT INTO str1 VALUES (1, 'a' COLLATE utf8mb4_0900_ai_ci), (2, 'A' COLLATE utf8mb4_0900_ai_ci), (3, 'c' COLLATE utf8mb4_0900_ai_ci), (4, 'D' COLLATE utf8mb4_0900_ai_ci);",
+			"CREATE TABLE str2 (a INT PRIMARY KEY, s TEXT COLLATE utf8mb4_0900_ai_ci);",
+			"INSERT INTO str2 VALUES (1, 'A' COLLATE utf8mb4_0900_ai_ci), (2, 'B' COLLATE utf8mb4_0900_ai_ci), (3, 'C' COLLATE utf8mb4_0900_ai_ci), (4, 'E' COLLATE utf8mb4_0900_ai_ci);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Skip:  true,
+				Query: "SELECT s, str1.s, str2.s FROM str1 INNER JOIN str2 USING(s);",
+				Expected: []sql.Row{
+					{"A", "A", "A"},
+					{"a", "a", "A"},
+					{"c", "c", "C"},
+				},
+			},
+			{
+				Query: "SELECT s, str1.s, str2.s FROM str1 LEFT OUTER JOIN str2 USING(s)",
+				Expected: []sql.Row{
+					{"a", "a", "A"},
+					{"A", "A", "A"},
+					{"c", "c", "C"},
+					{"D", "D", nil},
+				},
+			},
+			{
+				Query: "SELECT s, str1.s, str2.s FROM str1 RIGHT OUTER JOIN str2 USING(s)",
+				Expected: []sql.Row{
+					{"A", "A", "A"},
+					{"A", "a", "A"},
+					{"B", nil, "B"},
+					{"C", "c", "C"},
+					{"E", nil, "E"},
+				},
+			},
+		},
+	},
+	{
 		Name: "Join with truthy condition",
 		SetUpScript: []string{
 			"CREATE TABLE `a` (aa int);",
@@ -1409,6 +1555,195 @@ var JoinScriptTests = []ScriptTest{
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/10899
+		Name: "IS NULL filter is preserved in multi-table join with left join",
+		SetUpScript: []string{
+			"create table p(id int, v int)",
+			"create table q(v int, qid int)",
+			"create table d(id int)",
+			"insert into p values (1, 10), (2, 20)",
+			"insert into q values (10, 100), (20, 200)",
+			"insert into d values (1)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "SELECT p.id, d.id FROM p JOIN q ON p.v = q.v LEFT JOIN d ON p.id = d.id JOIN q q2 ON q2.qid = q.qid WHERE d.id IS NULL;",
+				Expected: []sql.Row{{2, nil}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11627
+		Name: "HAVING resolves aggregate inputs from separate aliases",
+		SetUpScript: []string{
+			"CREATE TABLE customers (id BIGINT PRIMARY KEY)",
+			"CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT, status VARCHAR(16), total BIGINT)",
+			"INSERT INTO customers VALUES (1)",
+			"INSERT INTO orders VALUES (1, 1, 'paid', 10), (2, 1, 'paid', 20)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "WITH paid AS (SELECT id, customer_id, total FROM orders WHERE status = 'paid') SELECT c.id, COUNT(p1.total) AS total_count, COUNT(p2.id) AS peer_orders FROM customers c JOIN paid p1 ON p1.customer_id = c.id LEFT JOIN paid p2 ON p2.customer_id = c.id AND p2.id <> p1.id GROUP BY c.id HAVING COUNT(p2.id) > 0",
+				Expected: []sql.Row{{int64(1), int64(2), int64(2)}},
+			},
+			{
+				Query:    "SELECT c.id, COUNT(p1.total) AS total_count, COUNT(p2.id) AS peer_orders FROM customers c JOIN orders p1 ON p1.customer_id = c.id LEFT JOIN orders p2 ON p2.customer_id = c.id AND p2.id <> p1.id WHERE p1.status = 'paid' AND p2.status = 'paid' GROUP BY c.id HAVING COUNT(p2.id) > 0",
+				Expected: []sql.Row{{int64(1), int64(2), int64(2)}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11886
+		Name: "Lookup join drops an AND conjunct when the ON clause also has an OR over indexed columns",
+		SetUpScript: []string{
+			"create table deps (id int primary key, type varchar(16), col_a varchar(32), col_b varchar(32), key k_type (type), key k_a (col_a));",
+			"insert into deps values (1, 'keep', 'X', null), (2, 'drop', 'X', null);",
+			"create table r (id varchar(32) primary key);",
+			"insert into r values ('X');",
+			"create table deps_comp (id int primary key, type varchar(16), col_a varchar(32), col_b varchar(32), key k_type_a (type, col_a), key k_type_b (type, col_b));",
+			"insert into deps_comp values (1, 'keep', 'X', null), (2, 'drop', 'X', null), (3, 'keep', null, 'X'), (4, 'drop', null, 'X');",
+			"create table deps_sep (id int primary key, type varchar(16), col_a varchar(32), col_b varchar(32), key k_type (type), key k_a (col_a), key k_b (col_b));",
+			"insert into deps_sep values (1, 'keep', 'X', null), (2, 'drop', 'X', null), (3, 'keep', null, 'X'), (4, 'drop', null, 'X');",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select d.id, d.type from r join deps d on d.type = 'keep' and (d.col_a = r.id or d.col_b = r.id) order by d.id;",
+				Expected: []sql.Row{{1, "keep"}},
+			},
+			{
+				Query:    "select d.id, d.type, d.col_a, d.col_b from r join deps_comp d on d.type = 'keep' and (d.col_a = r.id or d.col_b = r.id) order by d.id;",
+				Expected: []sql.Row{{1, "keep", "X", nil}, {3, "keep", nil, "X"}},
+			},
+			{
+				Query:    "select d.id, d.type from r join deps_sep d on d.type = 'keep' and (d.col_a = r.id or d.col_b = r.id) order by d.id;",
+				Expected: []sql.Row{{1, "keep"}, {3, "keep"}},
+			},
+		},
+	},
+	{
+		Name: "semi and anti joins on an alias of a pruned table",
+		SetUpScript: []string{
+			"create table pruned_t1 (a int primary key, b int, c int);",
+			"create table pruned_t2 (x int primary key);",
+			"insert into pruned_t1 values (1, 10, 100), (2, 20, 200);",
+			"insert into pruned_t2 values (10), (100);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select * from (select s0.b from (select b from pruned_t1) s0 where s0.b in (select x from pruned_t2)) o;",
+				Expected: []sql.Row{{10}},
+			},
+			{
+				Query:    "with o as (select s0.b from (select b from pruned_t1) s0 where s0.b in (select x from pruned_t2)) select * from o;",
+				Expected: []sql.Row{{10}},
+			},
+			{
+				Query:    "select (select s0.b from (select b from pruned_t1) s0 where s0.b in (select x from pruned_t2) limit 1);",
+				Expected: []sql.Row{{10}},
+			},
+			{
+				Query:    "select * from (select s0.c from (select c from pruned_t1) s0 where exists (select 1 from pruned_t2 where x = s0.c)) o;",
+				Expected: []sql.Row{{100}},
+			},
+			{
+				Query:    "select * from (select s0.c, s0.b from (select b, c from pruned_t1) s0 where s0.b in (select x from pruned_t2)) o;",
+				Expected: []sql.Row{{100, 10}},
+			},
+			{
+				Query:    "select * from (select s0.c from (select c from pruned_t1) s0 where s0.c not in (select x from pruned_t2)) o;",
+				Expected: []sql.Row{{200}},
+			},
+			{
+				Query:    "select * from (select s0.c from (select c from pruned_t1) s0 where not exists (select 1 from pruned_t2 where x = s0.c)) o;",
+				Expected: []sql.Row{{200}},
+			},
+			{
+				Query:    "create view pruned_v as select s0.b from (select b from pruned_t1) s0 where s0.b in (select x from pruned_t2);",
+				Expected: []sql.Row{{types.OkResult{}}},
+			},
+			{
+				Query:    "select * from pruned_v;",
+				Expected: []sql.Row{{10}},
+			},
+		},
+	},
+	{
+		// Join reordering must not build a join that drops a filter whose edge connects both inputs but is not
+		// applicable to them. Derived from sqllogictest select5.test.
+		Name: "join reordering does not drop filters of large cross join",
+		SetUpScript: []string{
+			"create table t10 (a10 int primary key, b10 int, x10 varchar(40));",
+			"insert into t10 values (1,8,'table t10 row 1'), (2,10,'table t10 row 2'), (3,7,'table t10 row 3'), (4,1,'table t10 row 4'), (5,5,'table t10 row 5'), (6,4,'table t10 row 6'), (7,3,'table t10 row 7'), (8,9,'table t10 row 8'), (9,6,'table t10 row 9'), (10,2,'table t10 row 10');",
+			"create table t23 (a23 int primary key, b23 int, x23 varchar(40));",
+			"insert into t23 values (1,9,'table t23 row 1'), (2,4,'table t23 row 2'), (3,2,'table t23 row 3'), (4,8,'table t23 row 4'), (5,3,'table t23 row 5'), (6,6,'table t23 row 6'), (7,7,'table t23 row 7'), (8,5,'table t23 row 8'), (9,10,'table t23 row 9'), (10,1,'table t23 row 10');",
+			"create table t24 (a24 int primary key, b24 int, x24 varchar(40));",
+			"insert into t24 values (1,10,'table t24 row 1'), (2,3,'table t24 row 2'), (3,8,'table t24 row 3'), (4,2,'table t24 row 4'), (5,5,'table t24 row 5'), (6,4,'table t24 row 6'), (7,6,'table t24 row 7'), (8,9,'table t24 row 8'), (9,1,'table t24 row 9'), (10,7,'table t24 row 10');",
+			"create table t29 (a29 int primary key, b29 int, x29 varchar(40));",
+			"insert into t29 values (1,4,'table t29 row 1'), (2,2,'table t29 row 2'), (3,9,'table t29 row 3'), (4,8,'table t29 row 4'), (5,10,'table t29 row 5'), (6,3,'table t29 row 6'), (7,7,'table t29 row 7'), (8,6,'table t29 row 8'), (9,5,'table t29 row 9'), (10,1,'table t29 row 10');",
+			"create table t30 (a30 int primary key, b30 int, x30 varchar(40));",
+			"insert into t30 values (1,5,'table t30 row 1'), (2,6,'table t30 row 2'), (3,10,'table t30 row 3'), (4,3,'table t30 row 4'), (5,7,'table t30 row 5'), (6,4,'table t30 row 6'), (7,9,'table t30 row 7'), (8,8,'table t30 row 8'), (9,2,'table t30 row 9'), (10,1,'table t30 row 10');",
+			"create table t38 (a38 int primary key, b38 int, x38 varchar(40));",
+			"insert into t38 values (1,2,'table t38 row 1'), (2,10,'table t38 row 2'), (3,5,'table t38 row 3'), (4,6,'table t38 row 4'), (5,4,'table t38 row 5'), (6,1,'table t38 row 6'), (7,7,'table t38 row 7'), (8,8,'table t38 row 8'), (9,9,'table t38 row 9'), (10,3,'table t38 row 10');",
+			"create table t43 (a43 int primary key, b43 int, x43 varchar(40));",
+			"insert into t43 values (1,2,'table t43 row 1'), (2,3,'table t43 row 2'), (3,8,'table t43 row 3'), (4,5,'table t43 row 4'), (5,10,'table t43 row 5'), (6,6,'table t43 row 6'), (7,4,'table t43 row 7'), (8,1,'table t43 row 8'), (9,9,'table t43 row 9'), (10,7,'table t43 row 10');",
+			"create table t46 (a46 int primary key, b46 int, x46 varchar(40));",
+			"insert into t46 values (1,1,'table t46 row 1'), (2,8,'table t46 row 2'), (3,7,'table t46 row 3'), (4,5,'table t46 row 4'), (5,9,'table t46 row 5'), (6,4,'table t46 row 6'), (7,2,'table t46 row 7'), (8,10,'table t46 row 8'), (9,6,'table t46 row 9'), (10,3,'table t46 row 10');",
+			"create table t50 (a50 int primary key, b50 int, x50 varchar(40));",
+			"insert into t50 values (1,8,'table t50 row 1'), (2,4,'table t50 row 2'), (3,6,'table t50 row 3'), (4,9,'table t50 row 4'), (5,2,'table t50 row 5'), (6,7,'table t50 row 6'), (7,1,'table t50 row 7'), (8,3,'table t50 row 8'), (9,5,'table t50 row 9'), (10,10,'table t50 row 10');",
+			"create table t61 (a61 int primary key, b61 int, x61 varchar(40));",
+			"insert into t61 values (1,9,'table t61 row 1'), (2,1,'table t61 row 2'), (3,7,'table t61 row 3'), (4,4,'table t61 row 4'), (5,2,'table t61 row 5'), (6,5,'table t61 row 6'), (7,8,'table t61 row 7'), (8,10,'table t61 row 8'), (9,3,'table t61 row 9'), (10,6,'table t61 row 10');",
+			"create table k10 (a10 int, b10 int, x10 varchar(40));",
+			"insert into k10 select * from t10;",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "SELECT x24,x30,x38,x29,x46,x23,x50,x43,x61,x10 FROM t23,t43,t10,t38,t50,t61,t46,t29,t24,t30 WHERE a29=b50 AND b29=a61 AND a24=b38 AND a30=b43 AND b61=a43 AND a46=b30 AND b46=a38 AND a23=7 AND b10=a50 AND a23=b24;",
+				Expected: []sql.Row{{"table t24 row 10", "table t30 row 5", "table t38 row 2", "table t29 row 1", "table t46 row 7", "table t23 row 7", "table t50 row 7", "table t43 row 4", "table t61 row 4", "table t10 row 3"}},
+			},
+			{
+				Query:    "SELECT count(*) FROM t23,t43,t10,t38,t50,t61,t46,t29,t24,t30 WHERE a29=b50 AND b29=a61 AND a24=b38 AND a30=b43 AND b61=a43 AND a46=b30 AND b46=a38 AND a23=7 AND b10=a50 AND a23=b24;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				// k10 has no primary key, so the join's functional dependencies have no usable key.
+				Query:    "SELECT count(*) FROM t23,t43,k10,t38,t50,t61,t46,t29,t24,t30 WHERE a29=b50 AND b29=a61 AND a24=b38 AND a30=b43 AND b61=a43 AND a46=b30 AND b46=a38 AND a23=7 AND b10=a50 AND a23=b24;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		// A correlated subquery can only be a join key on the side that provides its outer columns.
+		Name: "join keys with correlated subqueries",
+		SetUpScript: []string{
+			"create table x (k int primary key, v int);",
+			"create table a (id int primary key, sym varchar(10));",
+			"create table b (bid int primary key, asset_id int, ts int, key (asset_id));",
+			"insert into x values (1, 10), (2, 20), (3, 30);",
+			"insert into a values (1, 'A'), (2, 'B');",
+			"insert into b values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: `select /*+ JOIN_ORDER(a, b, x) */ x.k, a.id, b.ts from x join a on a.sym in ('A', 'B')
+join b on b.asset_id = a.id and b.ts = (select min(b2.ts) from b b2 where b2.asset_id = a.id)
+where x.k = b.ts / 10 order by 1, 2, 3`,
+				Expected: []sql.Row{{1, 1, 10}, {3, 2, 30}},
+			},
+			{
+				Query: `select /*+ JOIN_ORDER(a, b, x) */ x.k, a.id, b.ts from x join a on a.sym in ('A', 'B')
+join b on b.asset_id = a.id and x.v = (select min(b2.ts) from b b2 where b2.asset_id = a.id)
+order by 1, 2, 3`,
+				Expected: []sql.Row{{1, 1, 10}, {1, 1, 20}, {3, 2, 30}, {3, 2, 40}},
+			},
+			{
+				Query: `select /*+ JOIN_ORDER(x, a, b) */ x.k, a.id, b.ts from x join a on a.sym in ('A', 'B')
+join b on b.asset_id = a.id and b.ts = (select min(b2.ts) from b b2 where b2.asset_id = a.id)
+where x.k = b.ts / 10 order by 1, 2, 3`,
+				Expected: []sql.Row{{1, 1, 10}, {3, 2, 30}},
+			},
+		},
+	},
 }
 
 var LateralJoinScriptTests = []ScriptTest{
@@ -1505,6 +1840,24 @@ var LateralJoinScriptTests = []ScriptTest{
 					{2, 4},
 					{3, 4},
 					{3, 5},
+				},
+			},
+			{
+				// A left lateral join with a trivially true condition must still null-extend
+				// left rows for which the lateral subquery produces no rows.
+				Query: "select * from t left join lateral (select * from t1 where t.i = t1.j) as tt on true order by t.i, tt.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{2, nil},
+					{3, nil},
+				},
+			},
+			{
+				Query: "select * from t left join lateral (select * from t1 where t.i = t1.j) as tt on 1 = 1 order by t.i, tt.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{2, nil},
+					{3, nil},
 				},
 			},
 
@@ -1729,4 +2082,691 @@ from three_pk outer_table join lateral (
 			},
 		},
 	},
+}
+
+// JoinsScriptTests contains self-contained joins script tests.
+var JoinsScriptTests = []ScriptTest{
+	{
+		Name: "outer join finish unmatched right side",
+		SetUpScript: []string{
+			`
+CREATE TABLE teams (
+  team VARCHAR(100),
+  namespace VARCHAR(100)
+);`,
+			"INSERT INTO teams(team, namespace) VALUES ('sam', 'sam1');",
+			"INSERT INTO teams(team, namespace) VALUES ('sam', 'sam2');",
+			"INSERT INTO teams(team, namespace) VALUES ('janos', 'janos1');",
+			`CREATE TABLE traces (
+  namespace VARCHAR(100),
+  value INT
+);`,
+			"INSERT INTO traces(namespace, value) VALUES ('janos1', '400');",
+			"INSERT INTO traces(namespace, value) VALUES ('0', '500');",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "SELECT  team,  sum(value) FROM traces FULL OUTER JOIN teams ON teams.namespace = traces.namespace GROUP BY team;",
+				Expected: []sql.Row{{"sam", nil}, {"janos", float64(400)}, {nil, float64(500)}},
+			},
+			{
+				Query:    "SELECT  team,  sum(value) FROM teams FULL OUTER JOIN traces ON teams.namespace = traces.namespace GROUP BY team;",
+				Expected: []sql.Row{{"sam", nil}, {"janos", float64(400)}, {nil, float64(500)}},
+			},
+		},
+	},
+	{
+		Name: "filter pushdown through join uppercase name",
+		SetUpScript: []string{
+			"create table A (A int primary key);",
+			"insert into A values (0),(1)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:           "select /*+ JOIN_ORDER(A, b) */ * from A join A b where a.A = 1 and b.A = 1",
+				ExpectedIndexes: []string{"primary", "primary"},
+			},
+		},
+	},
+	{
+		Name: "3 tables, linear join",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select ya from a join b on ya - 1= xb join c on xc = zb - 2",
+				Expected: []sql.Row{{2}},
+			},
+		},
+	},
+	{
+		Name: "3 tables, v join",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select za from a join b on ya - 1 = xb join c on xa = xc",
+				Expected: []sql.Row{{3}},
+			},
+		},
+	},
+	{
+		Name: "3 tables, linear join, indexes on A,C",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from a join b on xa = yb - 1 join c on yb - 1 = xc",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "4 tables, linear join",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from a join b on ya - 1 = xb join c on xb = xc join d on xc = xd",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "4 tables, linear join, index on D",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from a join b on ya = yb join c on yb = yc join d on yc - 1 = xd",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "4 tables, left join, indexes on all tables",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from a left join b on ya = yb left join c on yb = yc left join d on yc - 1 = xd",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "4 tables, linear join, index on B, D",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from a join b on ya - 1 = xb join c on yc = za - 1 join d on yc - 1 = xd",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "4 tables, all joined to A",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from a join b on xa = xb join c on ya - 1 = xc join d on za - 2 = xd",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	// {
+	// 	Name: "4 tables, all joined to D",
+	// 	SetUpScript: []string{
+	// 		"create table a (xa int primary key, ya int, za int)",
+	// 		"create table b (xb int primary key, yb int, zb int)",
+	// 		"create table c (xc int primary key, yc int, zc int)",
+	// 		"create table d (xd int primary key, yd int, zd int)",
+	// 		"insert into a values (1,2,3)",
+	// 		"insert into b values (1,2,3)",
+	// 		"insert into c values (1,2,3)",
+	// 		"insert into d values (1,2,3)",
+	// 	},
+	// 	Assertions: []ScriptTestAssertion{
+	// 		{
+	// 			// gives an error in mysql, a needs an alias
+	// 			Query: "select xa from d join a on yd = xa join c on yd = xc join a on xa = yd",
+	// 			Expected: []sql.Row{{1}},
+	// 		},
+	// 	},
+	// },
+	{
+		Name: "4 tables, all joined to D",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "select xa from d join a on yd - 1 = xa join c on zd - 2 = xc join b on xb = zd - 2",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "5 tables, complex join conditions",
+		SetUpScript: []string{
+			"create table a (xa int primary key, ya int, za int)",
+			"create table b (xb int primary key, yb int, zb int)",
+			"create table c (xc int primary key, yc int, zc int)",
+			"create table d (xd int primary key, yd int, zd int)",
+			"create table e (xe int, ye int, ze int, primary key(xe, ye))",
+			"insert into a values (1,2,3)",
+			"insert into b values (1,2,3)",
+			"insert into c values (1,2,3)",
+			"insert into d values (1,2,3)",
+			"insert into e values (1,2,3)",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: `select xa from a
+									join b on ya - 1 = xb
+									join c on xc = za - 2
+									join d on xd = yb - 1
+									join e on xe = zb - 2 and ye = yc`,
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "Indexed Join On Keyless Table",
+		SetUpScript: []string{
+			"create table l (pk int primary key, c0 int, c1 int);",
+			"create table r (c0 int, c1 int, third int);",
+			"create index r_c0 on r (c0);",
+			"create index r_c1 on r (c1);",
+			"create index r_third on r (third);",
+			"insert into l values (0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 0, 2), (4, 2, 0), (5, 1, 2), (6, 2, 1), (7, 2, 2);",
+			"insert into l values (256, 1024, 4096);",
+			"insert into r values (1, 1, -1), (2, 2, -1), (2, 2, -1);",
+			"insert into r values (-1, -1, 256);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: "select pk, l.c0, l.c1 from l join r on l.c0 = r.c0 or l.c1 = r.c1 order by 1, 2, 3;",
+				Expected: []sql.Row{
+					{1, 0, 1},
+					{2, 1, 0},
+					{3, 0, 2},
+					{3, 0, 2},
+					{4, 2, 0},
+					{4, 2, 0},
+					{5, 1, 2},
+					{5, 1, 2},
+					{5, 1, 2},
+					{6, 2, 1},
+					{6, 2, 1},
+					{6, 2, 1},
+					{7, 2, 2},
+					{7, 2, 2},
+				},
+			},
+			{
+				Query: "select pk, l.c0, l.c1 from l join r on l.c0 = r.c0 or l.c1 = r.c1 or l.pk = r.third order by 1, 2, 3;",
+				Expected: []sql.Row{
+					{1, 0, 1},
+					{2, 1, 0},
+					{3, 0, 2},
+					{3, 0, 2},
+					{4, 2, 0},
+					{4, 2, 0},
+					{5, 1, 2},
+					{5, 1, 2},
+					{5, 1, 2},
+					{6, 2, 1},
+					{6, 2, 1},
+					{6, 2, 1},
+					{7, 2, 2},
+					{7, 2, 2},
+					{256, 1024, 4096},
+				},
+			},
+			{
+				Query: "select pk, l.c0, l.c1 from l join r on l.c0 = r.c0 or l.c1 < 4 and l.c1 = r.c1 or l.c1 >= 4 and l.c1 = r.c1 order by 1, 2, 3;",
+				Expected: []sql.Row{
+					{1, 0, 1},
+					{2, 1, 0},
+					{3, 0, 2},
+					{3, 0, 2},
+					{4, 2, 0},
+					{4, 2, 0},
+					{5, 1, 2},
+					{5, 1, 2},
+					{5, 1, 2},
+					{6, 2, 1},
+					{6, 2, 1},
+					{6, 2, 1},
+					{7, 2, 2},
+					{7, 2, 2},
+				},
+			},
+		},
+	},
+	{
+		Name: "JOIN on non-index-prefix columns do not panic (Dolt Issue #2366)",
+		SetUpScript: []string{
+			"CREATE TABLE `player_season_stat_totals` (`player_id` int NOT NULL, `team_id` int NOT NULL, `season_id` int NOT NULL, `minutes` int, `games_started` int, `games_played` int, `2pm` int, `2pa` int, `3pm` int, `3pa` int, `ftm` int, `fta` int, `ast` int, `stl` int, `blk` int, `tov` int, `pts` int, `orb` int, `drb` int, `trb` int, `pf` int, `season_type_id` int NOT NULL, `league_id` int NOT NULL DEFAULT 0, PRIMARY KEY (`player_id`,`team_id`,`season_id`,`season_type_id`,`league_id`));",
+			"CREATE TABLE `team_seasons` (`team_id` int NOT NULL, `league_id` int NOT NULL, `season_id` int NOT NULL, `prefix` varchar(100), `nickname` varchar(100), `abbreviation` varchar(100), `city` varchar(100), `state` varchar(100), `country` varchar(100), PRIMARY KEY (`team_id`,`league_id`,`season_id`));",
+			"INSERT INTO player_season_stat_totals VALUES (1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1);",
+			"INSERT INTO team_seasons VALUES (1,1,1,'','','','','','');",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    "SELECT stats.* FROM player_season_stat_totals stats LEFT JOIN team_seasons ON team_seasons.team_id = stats.team_id AND team_seasons.season_id = stats.season_id;",
+				Expected: []sql.Row{{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/3065
+		Name: "join index lookups do not handle filters",
+		SetUpScript: []string{
+			"create table a (x int primary key)",
+			"create table b (y int primary key, x int, index idx_x(x))",
+			"create table c (z int primary key, x int, y int, index idx_x(x))",
+			"insert into a values (0),(1),(2),(3)",
+			"insert into b values (0,1), (1,1), (2,2), (3,2)",
+			"insert into c values (0,1,0), (1,1,0), (2,2,1), (3,2,1)",
+		},
+		Query: "select a.* from a join b on a.x = b.x join c where c.x = a.x and b.x = 1",
+		Expected: []sql.Row{
+			{1},
+			{1},
+			{1},
+			{1},
+		},
+	},
+	{
+		Name:    "hash lookup for joins works with binary",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"create table uv (u int primary key, v int);",
+			"create table xy (x int primary key, y int);",
+			"insert into uv values (0,0), (1,1), (2,2);",
+			"insert into xy values (0,0), (1,1), (2,2);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: "select uv.u from uv join xy on binary xy.x = binary uv.u;",
+				Expected: []sql.Row{
+					{0},
+					{1},
+					{2},
+				},
+			},
+		},
+	},
+	{
+		Name: "subquery with range heap join",
+		SetUpScript: []string{
+			"create table a (i int primary key, start int, end int, name varchar(32));",
+			"insert into a values (1, 603000, 605001, 'test');",
+			"create table b (i int primary key);",
+			"insert into b values (600000), (605000), (608000);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: "select a.i from (select 'test' as name) sq join a on sq.name = a.name join b on b.i between a.start and a.end;",
+				Expected: []sql.Row{
+					{1},
+				},
+			},
+			{
+				Query: "select * from (select 'test' as name, 1 as x, 2 as y, 3 as z) sq join a on sq.name = a.name join b on b.i between a.start and a.end;",
+				Expected: []sql.Row{
+					{"test", 1, 2, 3, 1, 603000, 605001, "test", 605000},
+				},
+			},
+		},
+	},
+	{
+		Name: "many joins with chain of ANDs",
+		SetUpScript: []string{
+			"create table t1  (a1  int primary key, b1  int);",
+			"create table t2  (a2  int primary key, b2  int);",
+			"create table t3  (a3  int primary key, b3  int);",
+			"create table t4  (a4  int primary key, b4  int);",
+			"create table t5  (a5  int primary key, b5  int);",
+			"create table t6  (a6  int primary key, b6  int);",
+			"create table t7  (a7  int primary key, b7  int);",
+			"create table t8  (a8  int primary key, b8  int);",
+			"create table t9  (a9  int primary key, b9  int);",
+			"create table t10 (a10 int primary key, b10 int);",
+			"insert into t1 values  (1, 1);",
+			"insert into t2 values  (1, 1);",
+			"insert into t3 values  (1, 1);",
+			"insert into t4 values  (1, 1);",
+			"insert into t5 values  (1, 1);",
+			"insert into t6 values  (1, 1);",
+			"insert into t7 values  (1, 1);",
+			"insert into t8 values  (1, 1);",
+			"insert into t9 values  (1, 1);",
+			"insert into t10 values (1, 1);",
+			"insert into t1 values  (2, 2);",
+			"insert into t2 values  (2, 2);",
+			"insert into t3 values  (2, 2);",
+			"insert into t4 values  (2, 2);",
+			"insert into t5 values  (2, 2);",
+			"insert into t6 values  (2, 2);",
+			"insert into t7 values  (2, 2);",
+			"insert into t8 values  (2, 2);",
+			"insert into t9 values  (2, 2);",
+			"insert into t10 values (2, 2);",
+			"insert into t1 values  (3, 3);",
+			"insert into t2 values  (3, 3);",
+			"insert into t3 values  (3, 3);",
+			"insert into t4 values  (3, 3);",
+			"insert into t5 values  (3, 3);",
+			"insert into t6 values  (3, 3);",
+			"insert into t7 values  (3, 3);",
+			"insert into t8 values  (3, 3);",
+			"insert into t9 values  (3, 3);",
+			"insert into t10 values (3, 3);",
+			"insert into t1 values  (4, 4);",
+			"insert into t2 values  (4, 4);",
+			"insert into t3 values  (4, 4);",
+			"insert into t4 values  (4, 4);",
+			"insert into t5 values  (4, 4);",
+			"insert into t6 values  (4, 4);",
+			"insert into t7 values  (4, 4);",
+			"insert into t8 values  (4, 4);",
+			"insert into t9 values  (4, 4);",
+			"insert into t10 values (4, 4);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: `
+select 
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10
+from
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10
+where
+      1 = a3  and
+     b9 = a3  and
+     b2 = a9  and
+    b10 = a2  and
+     b5 = a10 and
+     b7 = a5  and
+     b4 = a7  and
+     b1 = a4  and
+     b8 = a1  and
+     b6 = a8
+;
+`,
+				Expected: []sql.Row{
+					{1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+				},
+			},
+		},
+	},
+	{
+		Name:    "test parenthesized tables",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"create table t1 (i int);",
+			"insert into t1 values (1), (2), (3);",
+			"create table t2 (j int);",
+			"insert into t2 values (1), (3);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: "select * from (t1)",
+				Expected: []sql.Row{
+					{1},
+					{2},
+					{3},
+				},
+			},
+			{
+				Query: "select * from (((((t1)))))",
+				Expected: []sql.Row{
+					{1},
+					{2},
+					{3},
+				},
+			},
+			{
+				Query: "select * from (((((t1 as t11)))))",
+				Expected: []sql.Row{
+					{1},
+					{2},
+					{3},
+				},
+			},
+			{
+				Query: "select * from (t1) join t2 where t1.i = t2.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{3, 3},
+				},
+			},
+			{
+				Query: "select * from t1 join (t2) where t1.i = t2.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{3, 3},
+				},
+			},
+			{
+				Query: "select * from (t1) join (t2) where t1.i = t2.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{3, 3},
+				},
+			},
+			{
+				Query: "select * from ((((t1)))) join ((((t2)))) where t1.i = t2.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{3, 3},
+				},
+			},
+			{
+				Query: "select * from (t1 as t11) join (t2 as t22) where t11.i = t22.j",
+				Expected: []sql.Row{
+					{1, 1},
+					{3, 3},
+				},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12505
+		Name: "lookup join NULL handling depends on the selected equality",
+		SetUpScript: []string{
+			"CREATE TABLE t(k INT PRIMARY KEY, c INT);",
+			"INSERT INTO t VALUES (0, NULL), (1, NULL);",
+			"CREATE INDEX idx ON t(c);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:           "SELECT b.x FROM t AS a JOIN (SELECT c AS x FROM t) AS b ON (b.x <=> b.x) AND (b.x = a.c);",
+				Expected:        []sql.Row{},
+				ExpectedIndexes: []string{"idx"},
+			},
+			{
+				Query:    "SELECT b.x FROM t AS a JOIN (SELECT c AS x FROM t) AS b ON (b.x = a.c) AND (b.x <=> b.x);",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT b.x FROM t AS a JOIN (SELECT c AS x FROM t) AS b ON b.x <=> a.c;",
+				Expected: []sql.Row{{nil}, {nil}, {nil}, {nil}},
+			},
+			{
+				Query:    "INSERT INTO t VALUES (2, 7), (3, 8);",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 2}}},
+			},
+			{
+				Query:    "SELECT b.x FROM t AS a JOIN (SELECT c AS x FROM t) AS b ON (b.x <=> b.x) AND (b.x = a.c);",
+				Expected: []sql.Row{{7}, {8}},
+			},
+			{
+				Query:    "SELECT b.x FROM t AS a JOIN (SELECT c AS x FROM t) AS b ON (b.x = a.c) AND (b.x <=> b.x);",
+				Expected: []sql.Row{{7}, {8}},
+			},
+			{
+				Query:    "SELECT b.x FROM t AS a JOIN (SELECT c AS x FROM t) AS b ON b.x <=> a.c;",
+				Expected: []sql.Row{{nil}, {nil}, {nil}, {nil}, {7}, {8}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12501
+		Name: "keyless table anti-join",
+		SetUpScript: []string{
+			"CREATE TABLE t0(c0 BOOLEAN, c1 BOOLEAN);",
+			"INSERT INTO t0(c1) VALUES (true), (false), (false);",
+			"INSERT INTO t0(c1, c0) VALUES (NULL, true);",
+			"INSERT INTO t0(c0, c1) VALUES (true, true), (true, true), (true, true);",
+			"ALTER TABLE t0 DROP COLUMN c1;",
+			"CREATE INDEX t0i0 ON t0(c0);",
+			"INSERT INTO t0(c0) VALUES (true), (true), (true), (false), (false), (true), (false);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query: `
+SELECT t0.c0, NULL
+FROM t0
+WHERE (NOT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT t0.c0 AS col0
+        FROM t0
+        WHERE (CASE false WHEN t0.c0 THEN t0.c0 ELSE t0.c0 END)
+    ) AS sub0
+    WHERE ((false) < ('WH'))
+));`,
+				Expected: []sql.Row{
+					{0, nil},
+					{0, nil},
+					{0, nil},
+					{1, nil},
+					{1, nil},
+					{1, nil},
+					{1, nil},
+					{1, nil},
+					{1, nil},
+					{1, nil},
+					{1, nil},
+					{nil, nil},
+					{nil, nil},
+					{nil, nil},
+				},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12523
+		Name: "joins with more tables than the join planner supports return an error",
+		SetUpScript: []string{
+			"CREATE TABLE t (i INT);",
+			"INSERT INTO t VALUES (1);",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:    chainedJoinQuery(64),
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    commaJoinQuery(64),
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:       chainedJoinQuery(65),
+				ExpectedErr: sql.ErrTooManyTables,
+			},
+			{
+				Query:       commaJoinQuery(65),
+				ExpectedErr: sql.ErrTooManyTables,
+			},
+		},
+	},
+}
+
+func chainedJoinQuery(n int) string {
+	var b strings.Builder
+	b.WriteString("SELECT COUNT(*) FROM t t0")
+	for i := 1; i < n; i++ {
+		fmt.Fprintf(&b, " JOIN t t%d ON t%d.i = t%d.i", i, i-1, i)
+	}
+	return b.String()
+}
+
+func commaJoinQuery(n int) string {
+	var b strings.Builder
+	b.WriteString("SELECT COUNT(*) FROM t t0")
+	for i := 1; i < n; i++ {
+		fmt.Fprintf(&b, ", t t%d", i)
+	}
+	return b.String()
 }

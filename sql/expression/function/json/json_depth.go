@@ -17,6 +17,8 @@ package json
 import (
 	"fmt"
 
+	"github.com/dolthub/go-mysql-server/sql/expression"
+
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
@@ -36,7 +38,7 @@ type JSONDepth struct {
 var _ sql.FunctionExpression = &JSONDepth{}
 
 // NewJSONDepth creates a new JSONDepth function.
-func NewJSONDepth(args ...sql.Expression) (sql.Expression, error) {
+func NewJSONDepth(ctx *sql.Context, args ...sql.Expression) (sql.Expression, error) {
 	if len(args) != 1 {
 		return nil, sql.ErrInvalidArgumentNumber.New("JSON_DEPTH", "1", len(args))
 	}
@@ -64,13 +66,13 @@ func (j *JSONDepth) String() string {
 }
 
 // Type implements sql.Expression interface.
-func (j *JSONDepth) Type() sql.Type {
+func (j *JSONDepth) Type(ctx *sql.Context) sql.Type {
 	return types.Int64
 }
 
 // IsNullable implements sql.Expression interface.
-func (j *JSONDepth) IsNullable() bool {
-	return j.JSON.IsNullable()
+func (j *JSONDepth) IsNullable(ctx *sql.Context) bool {
+	return j.JSON.IsNullable(ctx)
 }
 
 // depth returns the maximum depth of a JSON document.
@@ -108,7 +110,7 @@ func (j *JSONDepth) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 
 	doc, err := getJSONDocumentFromRow(ctx, row, j.JSON)
 	if err != nil {
-		return nil, getJsonFunctionError("json_depth", 1, err)
+		return nil, expression.JsonFunctionError("json_depth", 1, err)
 	}
 	if doc == nil {
 		return nil, nil
@@ -132,6 +134,6 @@ func (j *JSONDepth) Children() []sql.Expression {
 }
 
 // WithChildren implements sql.Expression interface.
-func (j *JSONDepth) WithChildren(children ...sql.Expression) (sql.Expression, error) {
-	return NewJSONDepth(children...)
+func (j *JSONDepth) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	return NewJSONDepth(ctx, children...)
 }

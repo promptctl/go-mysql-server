@@ -37,7 +37,7 @@ var _ sql.FunctionExpression = (*ToBase64)(nil)
 var _ sql.CollationCoercible = (*ToBase64)(nil)
 
 // NewToBase64 creates a new ToBase64 expression.
-func NewToBase64(e sql.Expression) sql.Expression {
+func NewToBase64(ctx *sql.Context, e sql.Expression) sql.Expression {
 	return &ToBase64{expression.UnaryExpressionStub{Child: e}}
 }
 
@@ -64,13 +64,13 @@ func (t *ToBase64) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	}
 
 	var strBytes []byte
-	if types.IsTextOnly(t.Child.Type()) {
-		val, _, err = t.Child.Type().Convert(ctx, val)
+	if types.IsTextOnly(t.Child.Type(ctx)) {
+		val, _, err = t.Child.Type(ctx).Convert(ctx, val)
 		if err != nil {
 			return nil, sql.ErrInvalidType.New(reflect.TypeOf(val))
 		}
 		// For string types we need to re-encode the internal string so that we get the correct base64 output
-		encoder := t.Child.Type().(sql.StringType).Collation().CharacterSet().Encoder()
+		encoder := t.Child.Type(ctx).(sql.StringType).Collation().CharacterSet().Encoder()
 		encodedBytes, ok := encoder.Encode(encodings.StringToBytes(val.(string)))
 		if !ok {
 			return nil, fmt.Errorf("unable to re-encode string for TO_BASE64 function")
@@ -81,7 +81,10 @@ func (t *ToBase64) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 		if err != nil {
 			return nil, sql.ErrInvalidType.New(reflect.TypeOf(val))
 		}
-		strBytes = val.([]byte)
+		strBytes, err = unwrapBytes(ctx, val)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	encoded := base64.StdEncoding.EncodeToString(strBytes)
@@ -114,20 +117,20 @@ func (t *ToBase64) String() string {
 }
 
 // IsNullable implements the Expression interface.
-func (t *ToBase64) IsNullable() bool {
-	return t.Child.IsNullable()
+func (t *ToBase64) IsNullable(ctx *sql.Context) bool {
+	return t.Child.IsNullable(ctx)
 }
 
 // WithChildren implements the Expression interface.
-func (t *ToBase64) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (t *ToBase64) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(t, len(children), 1)
 	}
-	return NewToBase64(children[0]), nil
+	return NewToBase64(ctx, children[0]), nil
 }
 
 // Type implements the Expression interface.
-func (t *ToBase64) Type() sql.Type {
+func (t *ToBase64) Type(ctx *sql.Context) sql.Type {
 	return types.LongText
 }
 
@@ -146,7 +149,7 @@ var _ sql.FunctionExpression = (*FromBase64)(nil)
 var _ sql.CollationCoercible = (*FromBase64)(nil)
 
 // NewFromBase64 creates a new FromBase64 expression.
-func NewFromBase64(e sql.Expression) sql.Expression {
+func NewFromBase64(ctx *sql.Context, e sql.Expression) sql.Expression {
 	return &FromBase64{expression.UnaryExpressionStub{Child: e}}
 }
 
@@ -162,24 +165,14 @@ func (t *FromBase64) Description() string {
 
 // Eval implements the Expression interface.
 func (t *FromBase64) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
-	str, err := t.Child.Eval(ctx, row)
-
-	if err != nil {
+	b, ok, err := evalASCIIBytes(ctx, t.Child, row)
+	if err != nil || !ok {
 		return nil, err
 	}
 
-	if str == nil {
+	decoded, ok := decodeBase64(b)
+	if !ok {
 		return nil, nil
-	}
-
-	str, _, err = types.LongText.Convert(ctx, str)
-	if err != nil {
-		return nil, sql.ErrInvalidType.New(reflect.TypeOf(str))
-	}
-
-	decoded, err := base64.StdEncoding.DecodeString(str.(string))
-	if err != nil {
-		return nil, err
 	}
 
 	return decoded, nil
@@ -191,24 +184,100 @@ func (t *FromBase64) String() string {
 }
 
 // IsNullable implements the Expression interface.
-func (t *FromBase64) IsNullable() bool {
-	return t.Child.IsNullable()
+func (t *FromBase64) IsNullable(ctx *sql.Context) bool {
+	return true
 }
 
 // WithChildren implements the Expression interface.
-func (t *FromBase64) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (t *FromBase64) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(t, len(children), 1)
 	}
-	return NewFromBase64(children[0]), nil
+	return NewFromBase64(ctx, children[0]), nil
 }
 
 // Type implements the Expression interface.
-func (t *FromBase64) Type() sql.Type {
+func (t *FromBase64) Type(ctx *sql.Context) sql.Type {
 	return types.LongBlob
 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
 func (*FromBase64) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
 	return sql.Collation_binary, 4
+}
+
+// evalASCIIBytes evaluates |expr| against |row| and encodes the result into an
+// ASCII-compatible byte slice. It returns (nil, false, nil) when the value is
+// SQL NULL or cannot be represented in the target encoding.
+//
+// Byte-oriented parsers expect single-byte ASCII characters without embedded
+// zero bytes, so wide character sets (ucs2, utf16, utf16le, and utf32) are
+// encoded as Latin-1 while other character sets use their own encoding.
+func evalASCIIBytes(ctx *sql.Context, expr sql.Expression, row sql.Row) ([]byte, bool, error) {
+	if expr == nil {
+		return nil, false, nil
+	}
+	v, err := expr.Eval(ctx, row)
+	if err != nil || v == nil {
+		return nil, false, err
+	}
+
+	str, collation, err := types.ConvertToCollatedString(ctx, v, expr.Type(ctx))
+	if err != nil {
+		return nil, false, err
+	}
+
+	cs := collation.CharacterSet()
+	switch cs {
+	case sql.CharacterSet_ucs2,
+		sql.CharacterSet_utf16,
+		sql.CharacterSet_utf16le,
+		sql.CharacterSet_utf32:
+		cs = sql.CharacterSet_latin1
+	}
+
+	b, ok := cs.Encoder().Encode(encodings.StringToBytes(str))
+	if !ok {
+		return nil, false, nil
+	}
+	return b, true, nil
+}
+
+// decodeBase64 decodes standard base64 bytes after removing ignored whitespace.
+// It returns (nil, false) for invalid bytes, incomplete 4-character groups, or
+// malformed padding, matching [FROM_BASE64].
+//
+// Whitespace removal skips tab, newline, carriage return, and space per
+// [TO_BASE64], as well as vertical tab, form feed, and nbspByte.
+//
+// [FROM_BASE64]: https://dev.mysql.com/doc/refman/8.4/en/string-functions.html#function_from-base64
+// [TO_BASE64]: https://dev.mysql.com/doc/refman/8.4/en/string-functions.html#function_to-base64
+func decodeBase64(src []byte) ([]byte, bool) {
+	cleaned := make([]byte, 0, len(src))
+	for _, b := range src {
+		if !base64Whitespace[b] {
+			cleaned = append(cleaned, b)
+		}
+	}
+
+	dst := make([]byte, base64.StdEncoding.DecodedLen(len(cleaned)))
+	n, err := base64.StdEncoding.Decode(dst, cleaned)
+	if err != nil {
+		return nil, false
+	}
+	return dst[:n], true
+}
+
+// nbspByte is the Latin-1 encoding of the non-breaking space character.
+const nbspByte = 0xa0
+
+// base64Whitespace marks bytes ignored as whitespace during base64 decoding.
+var base64Whitespace = [256]bool{
+	'\t':     true,
+	'\n':     true,
+	'\v':     true,
+	'\f':     true,
+	'\r':     true,
+	' ':      true,
+	nbspByte: true,
 }

@@ -31,7 +31,7 @@ var _ sql.FunctionExpression = (*LoadFile)(nil)
 var _ sql.CollationCoercible = (*LoadFile)(nil)
 
 // NewLoadFile returns a LoadFile object for the LOAD_FILE() function.
-func NewLoadFile(fileName sql.Expression) sql.Expression {
+func NewLoadFile(ctx *sql.Context, fileName sql.Expression) sql.Expression {
 	return &LoadFile{
 		fileName: fileName,
 	}
@@ -53,7 +53,7 @@ func (l *LoadFile) String() string {
 }
 
 // Type implements sql.Expression.
-func (l *LoadFile) Type() sql.Type {
+func (l *LoadFile) Type(ctx *sql.Context) sql.Type {
 	return types.LongBlob
 }
 
@@ -63,12 +63,11 @@ func (*LoadFile) CollationCoercibility(ctx *sql.Context) (collation sql.Collatio
 }
 
 // IsNullable implements sql.Expression.
-func (l *LoadFile) IsNullable() bool {
+func (l *LoadFile) IsNullable(ctx *sql.Context) bool {
 	return true
 }
 
-// TODO: Allow FILE privileges for GRANT
-// Eval implements sql.Expression.
+// Eval implements sql.Expression. The planbuilder requires the FILE privilege for any query that calls LOAD_FILE.
 func (l *LoadFile) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	dir, err := ctx.Session.GetSessionVariable(ctx, "secure_file_priv")
 	if err != nil {
@@ -113,34 +112,40 @@ func (l *LoadFile) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 // getFile returns the file handler for the passed in filename. The file must be in the secure_file_priv
 // directory.
 func (l *LoadFile) getFile(ctx *sql.Context, row sql.Row, secureFileDir string) (*os.File, error) {
-	fileName, err := l.fileName.Eval(ctx, row)
+	fileNameVal, err := l.fileName.Eval(ctx, row)
 	if err != nil {
 		return nil, err
+	}
+	if fileNameVal == nil {
+		return nil, nil
+	}
+
+	converted, _, err := types.TypeAwareConversion(ctx, fileNameVal, l.fileName.Type(ctx), types.LongText)
+	if err != nil {
+		return nil, err
+	}
+	if converted == nil {
+		return nil, nil
+	}
+
+	fileName, ok := converted.(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type converting %v to string: %T", fileNameVal, converted)
 	}
 
 	// If the secure_file_priv directory is not set, just read the file from whatever directory it is in
 	// Otherwise determine whether the file is in the secure_file_priv directory.
 	if secureFileDir == "" {
-		return os.Open(fileName.(string))
+		return os.Open(fileName)
 	}
 
-	// Open the two directories (secure_file_priv and the file dir) and validate they are the same.
-	sDir, err := os.Open(secureFileDir)
+	// Compare directory identities without retaining open directory handles.
+	sStat, err := os.Stat(secureFileDir)
 	if err != nil {
 		return nil, err
 	}
 
-	sStat, err := sDir.Stat()
-	if err != nil {
-		return nil, err
-	}
-
-	ffDir, err := os.Open(filepath.Dir(fileName.(string)))
-	if err != nil {
-		return nil, err
-	}
-
-	fStat, err := ffDir.Stat()
+	fStat, err := os.Stat(filepath.Dir(fileName))
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +155,7 @@ func (l *LoadFile) getFile(ctx *sql.Context, row sql.Row, secureFileDir string) 
 		return nil, nil
 	}
 
-	return os.Open(fileName.(string))
+	return os.Open(fileName)
 }
 
 // isFileTooBig return the current file size and whether or not it is larger than max_allowed_packet.
@@ -160,7 +165,7 @@ func isFileTooBig(ctx *sql.Context, file *os.File) (int64, bool, error) {
 		return -1, false, err
 	}
 
-	val, err := ctx.Session.GetSessionVariable(ctx, "max_allowed_packet")
+	val, err := ctx.Session.GetSessionVariable(ctx, sql.MaxAllowedPacketSessionVar)
 	if err != nil {
 		return -1, false, err
 	}
@@ -174,12 +179,12 @@ func (l *LoadFile) Children() []sql.Expression {
 }
 
 // WithChildren implements sql.Expression.
-func (l *LoadFile) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (l *LoadFile) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(l, len(children), 1)
 	}
 
-	return NewLoadFile(children[0]), nil
+	return NewLoadFile(ctx, children[0]), nil
 }
 
 // FunctionName implements sql.FunctionExpression.

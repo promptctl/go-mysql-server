@@ -34,7 +34,7 @@ var _ sql.FunctionExpression = (*Reverse)(nil)
 var _ sql.CollationCoercible = (*Reverse)(nil)
 
 // NewReverse creates a new Reverse expression.
-func NewReverse(e sql.Expression) sql.Expression {
+func NewReverse(ctx *sql.Context, e sql.Expression) sql.Expression {
 	return &Reverse{expression.UnaryExpressionStub{Child: e}}
 }
 
@@ -86,16 +86,16 @@ func (r *Reverse) String() string {
 }
 
 // WithChildren implements the Expression interface.
-func (r *Reverse) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (r *Reverse) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(r, len(children), 1)
 	}
-	return NewReverse(children[0]), nil
+	return NewReverse(ctx, children[0]), nil
 }
 
 // Type implements the Expression interface.
-func (r *Reverse) Type() sql.Type {
-	return r.Child.Type()
+func (r *Reverse) Type(ctx *sql.Context) sql.Type {
+	return types.LongTextForType(r.Child.Type(ctx))
 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
@@ -114,7 +114,7 @@ var _ sql.FunctionExpression = (*Repeat)(nil)
 var _ sql.CollationCoercible = (*Repeat)(nil)
 
 // NewRepeat creates a new Repeat expression.
-func NewRepeat(str sql.Expression, count sql.Expression) sql.Expression {
+func NewRepeat(ctx *sql.Context, str sql.Expression, count sql.Expression) sql.Expression {
 	return &Repeat{expression.BinaryExpressionStub{LeftChild: str, RightChild: count}}
 }
 
@@ -133,7 +133,7 @@ func (r *Repeat) String() string {
 }
 
 // Type implements the Expression interface.
-func (r *Repeat) Type() sql.Type {
+func (r *Repeat) Type(ctx *sql.Context) sql.Type {
 	return types.LongText
 }
 
@@ -145,11 +145,11 @@ func (r *Repeat) CollationCoercibility(ctx *sql.Context) (collation sql.Collatio
 }
 
 // WithChildren implements the Expression interface.
-func (r *Repeat) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (r *Repeat) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 2 {
 		return nil, sql.ErrInvalidChildrenNumber.New(r, len(children), 2)
 	}
-	return NewRepeat(children[0], children[1]), nil
+	return NewRepeat(ctx, children[0], children[1]), nil
 }
 
 // Eval implements the Expression interface.
@@ -186,7 +186,17 @@ func (r *Repeat) Eval(
 	if count.(int32) < 0 {
 		return nil, ErrNegativeRepeatCount.New(count)
 	}
-	return strings.Repeat(str.(string), int(count.(int32))), nil
+
+	result := str.(string)
+	repeatCount := int(count.(int32))
+	if repeatCount == 0 || len(result) == 0 {
+		return "", nil
+	}
+
+	if exceeded, err := sql.WarnIfMaxPacketSizeExceeded(ctx, r.FunctionName(), 0, int64(repeatCount), int64(len(result))); err != nil || exceeded {
+		return nil, err
+	}
+	return strings.Repeat(result, repeatCount), nil
 }
 
 // Replace is a function that returns a string with all occurrences of fromStr replaced by the
@@ -201,7 +211,7 @@ var _ sql.FunctionExpression = (*Replace)(nil)
 var _ sql.CollationCoercible = (*Replace)(nil)
 
 // NewReplace creates a new Replace expression.
-func NewReplace(str sql.Expression, fromStr sql.Expression, toStr sql.Expression) sql.Expression {
+func NewReplace(ctx *sql.Context, str sql.Expression, fromStr sql.Expression, toStr sql.Expression) sql.Expression {
 	return &Replace{str, fromStr, toStr}
 }
 
@@ -226,8 +236,8 @@ func (r *Replace) Resolved() bool {
 }
 
 // IsNullable implements the Expression interface.
-func (r *Replace) IsNullable() bool {
-	return r.str.IsNullable() || r.fromStr.IsNullable() || r.toStr.IsNullable()
+func (r *Replace) IsNullable(ctx *sql.Context) bool {
+	return r.str.IsNullable(ctx) || r.fromStr.IsNullable(ctx) || r.toStr.IsNullable(ctx)
 }
 
 func (r *Replace) String() string {
@@ -235,25 +245,21 @@ func (r *Replace) String() string {
 }
 
 // Type implements the Expression interface.
-func (r *Replace) Type() sql.Type {
+func (r *Replace) Type(ctx *sql.Context) sql.Type {
 	return types.LongText
 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
-func (r *Replace) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
-	collation, coercibility = sql.GetCoercibility(ctx, r.str)
-	otherCollation, otherCoercibility := sql.GetCoercibility(ctx, r.fromStr)
-	collation, coercibility = sql.ResolveCoercibility(collation, coercibility, otherCollation, otherCoercibility)
-	otherCollation, otherCoercibility = sql.GetCoercibility(ctx, r.toStr)
-	return sql.ResolveCoercibility(collation, coercibility, otherCollation, otherCoercibility)
+func (r *Replace) CollationCoercibility(ctx *sql.Context) (sql.CollationID, byte) {
+	return sql.ResolveCoercibilityExpressions(ctx, r.str, r.fromStr, r.toStr)
 }
 
 // WithChildren implements the Expression interface.
-func (r *Replace) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (r *Replace) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 3 {
 		return nil, sql.ErrInvalidChildrenNumber.New(r, len(children), 3)
 	}
-	return NewReplace(children[0], children[1], children[2]), nil
+	return NewReplace(ctx, children[0], children[1], children[2]), nil
 }
 
 // Eval implements the Expression interface.

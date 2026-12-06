@@ -35,7 +35,7 @@ var _ sql.FunctionExpression = (*JsonLength)(nil)
 var _ sql.CollationCoercible = (*JsonLength)(nil)
 
 // NewJsonLength creates a new JsonLength UDF.
-func NewJsonLength(args ...sql.Expression) (sql.Expression, error) {
+func NewJsonLength(ctx *sql.Context, args ...sql.Expression) (sql.Expression, error) {
 	if len(args) == 0 || len(args) > 2 {
 		return nil, sql.ErrInvalidArgumentNumber.New("JSON_LENGTH", 2, len(args))
 	} else if len(args) == 1 {
@@ -61,7 +61,7 @@ func (j *JsonLength) Resolved() bool {
 }
 
 // Type implements the sql.Expression interface.
-func (j *JsonLength) Type() sql.Type { return types.Int64 }
+func (j *JsonLength) Type(ctx *sql.Context) sql.Type { return types.Int64 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
 func (*JsonLength) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
@@ -75,7 +75,7 @@ func (j *JsonLength) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 
 	doc, err := getJSONDocumentFromRow(ctx, row, j.JSON)
 	if err != nil {
-		return nil, getJsonFunctionError("json_length", 1, err)
+		return nil, expression.JsonFunctionError("json_length", 1, err)
 	}
 	if doc == nil {
 		return nil, nil
@@ -88,11 +88,9 @@ func (j *JsonLength) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	if pathVal == nil {
 		return nil, nil
 	}
-	var path string
-	if p, _, strErr := types.LongText.Convert(ctx, pathVal); strErr == nil {
-		path = p.(string)
-	} else {
-		return nil, strErr
+	path, _, err := types.ConvertToString(ctx, pathVal, types.LongText, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	res, err := types.LookupJSONValue(ctx, doc, path)
@@ -111,11 +109,9 @@ func (j *JsonLength) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 
 	switch v := val.(type) {
 	case nil:
-		return nil, nil
+		// A JSON null is a scalar, so its length is one.
+		return 1, nil
 	case []interface{}:
-		if len(v) == 0 {
-			return nil, nil
-		}
 		return len(v), nil
 	case map[string]interface{}:
 		return len(v), nil
@@ -125,8 +121,8 @@ func (j *JsonLength) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 }
 
 // IsNullable implements the sql.Expression interface.
-func (j *JsonLength) IsNullable() bool {
-	return j.JSON.IsNullable()
+func (j *JsonLength) IsNullable(ctx *sql.Context) bool {
+	return j.JSON.IsNullable(ctx)
 }
 
 // Children implements the sql.Expression interface.
@@ -135,10 +131,10 @@ func (j *JsonLength) Children() []sql.Expression {
 }
 
 // WithChildren implements the Expression interface.
-func (j *JsonLength) WithChildren(children ...sql.Expression) (sql.Expression, error) {
-	return NewJsonLength(children...)
+func (j *JsonLength) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	return NewJsonLength(ctx, children...)
 }
 
 func (j *JsonLength) String() string {
-	return fmt.Sprintf("json_length(%s)", j.JSON.String())
+	return fmt.Sprintf("json_length(%s, %s)", j.JSON.String(), j.Path.String())
 }

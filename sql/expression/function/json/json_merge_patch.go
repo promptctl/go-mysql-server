@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/dolthub/go-mysql-server/sql/expression"
+
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
@@ -54,7 +56,7 @@ type JSONMergePatch struct {
 var _ sql.FunctionExpression = &JSONMergePatch{}
 
 // NewJSONMergePatch creates a new JSONMergePatch function.
-func NewJSONMergePatch(args ...sql.Expression) (sql.Expression, error) {
+func NewJSONMergePatch(ctx *sql.Context, args ...sql.Expression) (sql.Expression, error) {
 	if len(args) < 2 {
 		return nil, sql.ErrInvalidArgumentNumber.New("JSON_MERGE_PATCH", 2, len(args))
 	}
@@ -92,14 +94,14 @@ func (j *JSONMergePatch) String() string {
 }
 
 // Type implements the Expression interface.
-func (j *JSONMergePatch) Type() sql.Type {
+func (j *JSONMergePatch) Type(ctx *sql.Context) sql.Type {
 	return types.JSON
 }
 
 // IsNullable implements the Expression interface.
-func (j *JSONMergePatch) IsNullable() bool {
+func (j *JSONMergePatch) IsNullable(ctx *sql.Context) bool {
 	for _, arg := range j.JSONs {
-		if arg.IsNullable() {
+		if arg.IsNullable(ctx) {
 			return true
 		}
 	}
@@ -110,7 +112,7 @@ func (j *JSONMergePatch) IsNullable() bool {
 func (j *JSONMergePatch) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	initDoc, err := getJSONDocumentFromRow(ctx, row, j.JSONs[0])
 	if err != nil {
-		return nil, getJsonFunctionError("json_merge_patch", 1, err)
+		return nil, expression.JsonFunctionError("json_merge_patch", 1, err)
 	}
 	if initDoc == nil {
 		return nil, nil
@@ -126,7 +128,7 @@ func (j *JSONMergePatch) Eval(ctx *sql.Context, row sql.Row) (interface{}, error
 		var doc sql.JSONWrapper
 		doc, err = getJSONDocumentFromRow(ctx, row, json)
 		if err != nil {
-			return nil, getJsonFunctionError("json_merge_patch", i+2, err)
+			return nil, expression.JsonFunctionError("json_merge_patch", i+2, err)
 		}
 		if doc == nil {
 			return nil, nil
@@ -146,6 +148,6 @@ func (j *JSONMergePatch) Children() []sql.Expression {
 }
 
 // WithChildren implements the Expression interface.
-func (j *JSONMergePatch) WithChildren(children ...sql.Expression) (sql.Expression, error) {
-	return NewJSONMergePatch(children...)
+func (j *JSONMergePatch) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	return NewJSONMergePatch(ctx, children...)
 }

@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/dolthub/go-mysql-server/sql/expression"
+
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
@@ -57,7 +59,7 @@ var _ sql.FunctionExpression = (*JSONContains)(nil)
 var _ sql.CollationCoercible = (*JSONContains)(nil)
 
 // NewJSONContains creates a new JSONContains function.
-func NewJSONContains(args ...sql.Expression) (sql.Expression, error) {
+func NewJSONContains(ctx *sql.Context, args ...sql.Expression) (sql.Expression, error) {
 	if len(args) < 2 || len(args) > 3 {
 		return nil, sql.ErrInvalidArgumentNumber.New("JSON_CONTAINS", "2 or 3", len(args))
 	}
@@ -104,7 +106,7 @@ func (j *JSONContains) String() string {
 	return fmt.Sprintf("%s(%s)", j.FunctionName(), strings.Join(parts, ","))
 }
 
-func (j *JSONContains) Type() sql.Type {
+func (j *JSONContains) Type(ctx *sql.Context) sql.Type {
 	return types.Boolean
 }
 
@@ -113,14 +115,14 @@ func (*JSONContains) CollationCoercibility(ctx *sql.Context) (collation sql.Coll
 	return sql.Collation_binary, 5
 }
 
-func (j *JSONContains) IsNullable() bool {
-	return j.JSONTarget.IsNullable() || j.JSONCandidate.IsNullable() || (j.Path != nil && j.Path.IsNullable())
+func (j *JSONContains) IsNullable(ctx *sql.Context) bool {
+	return j.JSONTarget.IsNullable(ctx) || j.JSONCandidate.IsNullable(ctx) || (j.Path != nil && j.Path.IsNullable(ctx))
 }
 
 func (j *JSONContains) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	target, err := getSearchableJSONVal(ctx, row, j.JSONTarget)
 	if err != nil {
-		return nil, getJsonFunctionError("json_contains", 1, err)
+		return nil, expression.JsonFunctionError("json_contains", 1, err)
 	}
 	if target == nil {
 		return nil, nil
@@ -128,7 +130,7 @@ func (j *JSONContains) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) 
 
 	candidate, err := getSearchableJSONVal(ctx, row, j.JSONCandidate)
 	if err != nil {
-		return nil, getJsonFunctionError("json_contains", 2, err)
+		return nil, expression.JsonFunctionError("json_contains", 2, err)
 	}
 	if candidate == nil {
 		return nil, nil
@@ -138,16 +140,16 @@ func (j *JSONContains) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) 
 	if j.Path != nil {
 		// Evaluate the given path if there is one
 		path, err := j.Path.Eval(ctx, row)
+		if err != nil || path == nil {
+			return nil, err
+		}
+
+		pathStr, _, err := types.ConvertToString(ctx, path, types.LongText, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		path, _, err = types.LongText.Convert(ctx, path)
-		if err != nil {
-			return nil, err
-		}
-
-		extracted, err := types.LookupJSONValue(ctx, target, path.(string))
+		extracted, err := types.LookupJSONValue(ctx, target, pathStr)
 		if err != nil {
 			return nil, err
 		}
@@ -181,10 +183,10 @@ func (j *JSONContains) Children() []sql.Expression {
 	return []sql.Expression{j.JSONTarget, j.JSONCandidate}
 }
 
-func (j *JSONContains) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (j *JSONContains) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(j.Children()) != len(children) {
 		return nil, fmt.Errorf("json_contains did not receive the correct amount of args")
 	}
 
-	return NewJSONContains(children...)
+	return NewJSONContains(ctx, children...)
 }

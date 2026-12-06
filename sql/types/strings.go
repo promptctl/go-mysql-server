@@ -15,17 +15,18 @@
 package types
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"reflect"
 	"strconv"
-	strings2 "strings"
+	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/vitess/go/sqltypes"
 	"github.com/dolthub/vitess/go/vt/proto/query"
-	"github.com/shopspring/decimal"
 	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -59,10 +60,9 @@ const (
 
 var (
 	// ErrLengthTooLarge is thrown when a string's length is too large given the other parameters.
-	ErrLengthTooLarge    = errors.NewKind("length is %v but max allowed is %v")
-	ErrLengthBeyondLimit = errors.NewKind("string '%v' is too large for column '%v'")
-	ErrBinaryCollation   = errors.NewKind("binary types must have the binary collation: %v")
-	ErrBadCharsetString  = errors.NewKind("Incorrect string value: '%v' for column '%s' at row %d")
+	ErrLengthTooLarge   = errors.NewKind("length is %v but max allowed is %v")
+	ErrBinaryCollation  = errors.NewKind("binary types must have the binary collation: %v")
+	ErrBadCharsetString = errors.NewKind("Incorrect string value: '%v' for column '%s' at row %d")
 
 	TinyText   = MustCreateStringWithDefaults(sqltypes.Text, TinyTextBlobMax)
 	Text       = MustCreateStringWithDefaults(sqltypes.Text, TextBlobMax)
@@ -242,6 +242,17 @@ func CreateLongText(collation sql.CollationID) sql.StringType {
 	return MustCreateString(sqltypes.Text, LongTextBlobMax/collation.CharacterSet().MaxLength(), collation)
 }
 
+// LongTextForType returns a LONGTEXT with the collation of |typ| if |typ|
+// is a text type with a collation, or LongText otherwise.
+func LongTextForType(typ sql.Type) sql.Type {
+	if IsText(typ) {
+		if tc, ok := typ.(sql.TypeWithCollation); ok {
+			return CreateLongText(tc.Collation())
+		}
+	}
+	return LongText
+}
+
 // MaxTextResponseByteLength implements the Type interface
 func (t StringType) MaxTextResponseByteLength(ctx *sql.Context) uint32 {
 	// For TEXT types, MySQL returns the maxByteLength multiplied by the size of the largest
@@ -304,34 +315,14 @@ func (t StringType) Compare(ctx context.Context, a interface{}, b interface{}) (
 		}
 	}
 
-	encoder := t.collation.CharacterSet().Encoder()
-	getRuneWeight := t.collation.Sorter()
-	for len(as) > 0 && len(bs) > 0 {
-		ar, aRead := encoder.NextRune(as)
-		br, bRead := encoder.NextRune(bs)
-		if aRead == 0 || bRead == 0 || aRead == utf8.RuneError || bRead == utf8.RuneError {
-			// TODO: return a real error
-			return 0, fmt.Errorf("malformed string encountered while comparing")
-		}
-		aWeight := getRuneWeight(ar)
-		bWeight := getRuneWeight(br)
-		if aWeight < bWeight {
-			return -1, nil
-		} else if aWeight > bWeight {
-			return 1, nil
-		}
-		as = as[aRead:]
-		bs = bs[bRead:]
+	if IsChar(t) || t.collation.IsPadSpace() {
+		as = t.collation.TrimRightSpace(as)
+		bs = t.collation.TrimRightSpace(bs)
 	}
 
-	// Strings are equal up to the compared length, so shorter strings sort before longer strings
-	if len(as) < len(bs) {
-		return -1, nil
-	} else if len(as) > len(bs) {
-		return 1, nil
-	} else {
-		return 0, nil
-	}
+	scannerA := sql.NewWeightScanner(t.collation, as)
+	scannerB := sql.NewWeightScanner(t.collation, bs)
+	return scannerA.Compare(&scannerB), nil
 }
 
 // CompareValue implements the sql.ValueType interface.
@@ -355,28 +346,31 @@ func (t StringType) Convert(ctx context.Context, v interface{}) (interface{}, sq
 			return v, sql.InRange, nil
 		}
 	}
-	val, err := ConvertToBytes(ctx, v, t, nil)
-	if err != nil {
-		return nil, sql.Overflow, err
+	val, inRange, err := ConvertToBytes(ctx, v, t, nil)
+	// Without a usable value, downstream callers (e.g. the IGNORE modifier)
+	// cannot downgrade this error, so bail early.
+	if val == nil && err != nil {
+		return nil, inRange, err
 	}
 
 	if IsBinaryType(t) {
 		// Avoid returning nil
 		if len(val) == 0 {
-			return []byte{}, sql.InRange, nil
+			return []byte{}, inRange, err
 		}
-		return val, sql.InRange, nil
+		return val, inRange, err
 	}
-	return string(val), sql.InRange, nil
+	return string(val), inRange, err
 
 }
 
-func ConvertToString(ctx context.Context, v interface{}, t sql.StringType, dest []byte) (string, error) {
-	ret, err := ConvertToBytes(ctx, v, t, dest)
-	return string(ret), err
+func ConvertToString(ctx context.Context, v interface{}, t sql.StringType, dest []byte) (string, sql.ConvertInRange, error) {
+	ret, inRange, err := ConvertToBytes(ctx, v, t, dest)
+	return string(ret), inRange, err
 }
 
-func ConvertToBytes(ctx context.Context, v interface{}, t sql.StringType, dest []byte) ([]byte, error) {
+// ConvertToBytes returns |v| as bytes of type |t|, appended to |dest|.
+func ConvertToBytes(ctx context.Context, v interface{}, t sql.StringType, dest []byte) ([]byte, sql.ConvertInRange, error) {
 	var val []byte
 	start := len(dest)
 	// Based on the type of the input, convert it into a byte array, writing it into |dest| to avoid an allocation.
@@ -428,74 +422,40 @@ func ConvertToBytes(ctx context.Context, v interface{}, t sql.StringType, dest [
 		start = 0
 	case time.Time:
 		val = s.AppendFormat(dest, sql.TimestampDatetimeLayout)
-	case decimal.Decimal:
-		val = append(dest, s.StringFixed(s.Exponent()*-1)...)
-	case decimal.NullDecimal:
-		if !s.Valid {
-			return nil, nil
-		}
-		val = append(dest, s.Decimal.String()...)
+	case *apd.Decimal:
+		val = append(dest, s.Text('f')...)
 	case sql.JSONWrapper:
 		var err error
 		val, err = JsonToMySqlBytes(ctx, s)
 		if err != nil {
-			return nil, err
+			return nil, sql.Overflow, err
 		}
 		start = 0
 	case sql.Wrapper[string]:
 		unwrapped, err := s.Unwrap(ctx)
 		if err != nil {
-			return nil, err
+			return nil, sql.Overflow, err
 		}
 		val = append(val, unwrapped...)
 	case sql.Wrapper[[]byte]:
 		var err error
 		val, err = s.Unwrap(ctx)
 		if err != nil {
-			return nil, err
+			return nil, sql.Overflow, err
 		}
 		start = 0
 	case GeometryValue:
-		return s.Serialize(), nil
+		return s.Serialize(), sql.InRange, nil
+	case Timespan:
+		val = s.AppendBytes(dest)
 	default:
-		return nil, sql.ErrConvertToSQL.New(s, t)
+		return nil, sql.Overflow, sql.ErrConvertToSQL.New(s, t)
 	}
 
-	// TODO: add this checking to the interface, rather than relying on the StringType implementation
-	st, isStringType := t.(StringType)
-	if isStringType {
-		if st.baseType == sqltypes.Text {
-			// for TEXT types, we use the byte length instead of the character length
-			if int64(len(val)) > st.maxByteLength {
-				return nil, ErrLengthBeyondLimit.New(val, t.String())
-			}
-		} else {
-			if t.CharacterSet().MaxLength() == 1 {
-				// if the character set only has a max size of 1, we can just count the bytes
-				if int64(len(val)) > st.maxCharLength {
-					return nil, ErrLengthBeyondLimit.New(val, t.String())
-				}
-			} else {
-				// TODO: this should count the string's length properly according to the character set
-				// convert 'val' string to rune to count the character length, not byte length
-				if int64(len(val)) > st.maxCharLength {
-					if int64(len([]rune(string(val)))) > st.maxCharLength {
-						return nil, ErrLengthBeyondLimit.New(val, t.String())
-					}
-				}
-			}
-		}
-
-		if st.baseType == sqltypes.Binary {
-			if b, ok := v.([]byte); ok {
-				// Make a copy now to avoid overwriting the original allocation.
-				val = append(dest, b...)
-				start = len(dest)
-			}
-			val = append(val, make([]byte, int(st.maxCharLength)-len(val))...)
-		}
+	if IsChar(t) {
+		trimmed := bytes.TrimRight(val[start:], " ")
+		val = val[:start+len(trimmed)]
 	}
-	val = val[start:]
 
 	// TODO: Completely unsure how this should actually be handled.
 	// We need to handle the conversion to the correct character set, but we only need to do it once. At this point, we
@@ -506,30 +466,63 @@ func ConvertToBytes(ctx context.Context, v interface{}, t sql.StringType, dest [
 	// On top of that, we internally only work with UTF8MB4 strings, so we'll make a hard assumption that all UTF8
 	// strings are valid for all character sets, and that all invalid UTF8 strings have not yet been converted.
 	// This isn't correct, but it's a better approximation than the old logic.
-	bytesVal := val
-	if !IsBinaryType(t) && !utf8.Valid(bytesVal) {
-		charset := t.CharacterSet()
-		if charset == sql.CharacterSet_utf8mb4 {
-			if sqlCtx, ok := ctx.(*sql.Context); ok && sql.LoadSqlMode(sqlCtx).Strict() {
-				// Strict mode: reject invalid UTF8
-				invalidByte := formatInvalidByteForError(bytesVal)
-				colName, rowNum := getColumnContext(ctx)
-				return nil, ErrBadCharsetString.New(invalidByte, colName, rowNum)
-			} else {
-				// Non-strict mode: truncate invalid bytes (MySQL behavior)
-				bytesVal = truncateInvalidUTF8(bytesVal)
-			}
-		} else {
-			var ok bool
-			if bytesVal, ok = t.CharacterSet().Encoder().Decode(bytesVal); !ok {
-				invalidByte := formatInvalidByteForError(bytesVal)
-				colName, rowNum := getColumnContext(ctx)
-				return nil, ErrBadCharsetString.New(invalidByte, colName, rowNum)
-			}
-		}
+	orig := val[start:]
+	decodeOK := true
+	if !IsBinaryType(t) && t.CharacterSet() != sql.CharacterSet_utf8mb4 && !utf8.Valid(orig) {
+		var decoded []byte
+		decoded, decodeOK = t.CharacterSet().Encoder().Decode(orig)
+		// On failure, decoded has the valid chars before the first bad byte.
+		val, start = decoded, 0
 	}
 
-	return bytesVal, nil
+	// The handler truncation funcs below require UTF-8 decoded strings because
+	// it steps through chars with NextRune, which reads UTF-8 in non-binary.
+	handler := sql.NewCharSetHandler(t.Collation())
+	limit := int(t.MaxCharacterLength())
+	truncateAt := handler.CharPos
+	if t.Type() == sqltypes.Text {
+		limit = int(t.MaxByteLength())
+		truncateAt = handler.MaxByteLength
+	}
+	converted := val[start:]
+	end := len(converted)
+	// chars <= bytes so checking the byte offset works with char limit too.
+	// Charset bytes may outnumber UTF-8 bytes, so scale by the widest char.
+	if end*int(t.CharacterSet().MaxLength()) > limit {
+		// If a malformed byte error occurs, it'll be at < limit, so it's not a
+		// length error. Instead, let charset validation after this cut the
+		// value at the byte and report a bad charset string in strict mode.
+		if pos, err := truncateAt(string(converted), limit); err == nil {
+			end = pos
+		}
+	}
+	if end != len(converted) {
+		return converted[:end], sql.Overflow, sql.ErrLengthBeyondLimit.New(val, t.String())
+	}
+
+	if t.Type() == sqltypes.Binary {
+		if b, ok := v.([]byte); ok {
+			// Make a copy now to avoid overwriting the original allocation.
+			val = append(dest, b...)
+			start = len(dest)
+		}
+		val = append(val, make([]byte, int(t.MaxCharacterLength())-len(val))...)
+	}
+	val = val[start:]
+
+	// TODO(#3846): reject characters the column's character set cannot hold.
+	if !IsBinaryType(t) && (!decodeOK || !utf8.Valid(val)) {
+		if sqlCtx, ok := ctx.(*sql.Context); ok && sql.LoadSqlMode(sqlCtx).Strict() {
+			// Strict mode: reject invalid UTF8
+			invalidByte := FormatInvalidByteForError(orig)
+			colName, rowNum := getColumnContext(ctx)
+			return TruncateInvalidUTF8(val), sql.Overflow, ErrBadCharsetString.New(invalidByte, colName, rowNum)
+		}
+		// Non-strict mode: truncate invalid bytes (MySQL behavior)
+		val = TruncateInvalidUTF8(val)
+	}
+
+	return val, sql.InRange, nil
 }
 
 // getColumnContext extracts column name and row number from context.
@@ -547,12 +540,11 @@ func getColumnContext(ctx context.Context) (string, int64) {
 	return colName, rowNum
 }
 
-// truncateInvalidUTF8 truncates byte slice at first invalid UTF8 sequence (MySQL non-strict behavior)
-func truncateInvalidUTF8(data []byte) []byte {
+// TruncateInvalidUTF8 truncates data at the first invalid UTF-8 byte sequence.
+func TruncateInvalidUTF8(data []byte) []byte {
 	for i := 0; i < len(data); {
 		r, size := utf8.DecodeRune(data[i:])
 		if r == utf8.RuneError && size == 1 {
-			// Invalid UTF8 sequence found, truncate here
 			return data[:i]
 		}
 		i += size
@@ -560,9 +552,9 @@ func truncateInvalidUTF8(data []byte) []byte {
 	return data
 }
 
-// formatInvalidByteForError formats invalid bytes for MySQL-compatible error messages.
+// FormatInvalidByteForError formats invalid bytes for error messages.
 // Shows consecutive invalid bytes, truncating with "..." after 6 bytes.
-func formatInvalidByteForError(bytesVal []byte) string {
+func FormatInvalidByteForError(bytesVal []byte) string {
 	if len(bytesVal) == 0 {
 		return fallbackInvalidByte
 	}
@@ -585,7 +577,7 @@ func formatInvalidByteForError(bytesVal []byte) string {
 	}
 
 	// Build the error string starting from first invalid byte
-	var result strings2.Builder
+	var result strings.Builder
 	maxBytesToShow := 6 // MySQL seems to show around 6 bytes before truncating
 	remainingBytes := bytesVal[firstInvalidPos:]
 
@@ -719,7 +711,7 @@ func (t StringType) SQL(ctx *sql.Context, dest []byte, v interface{}) (sqltypes.
 	start := len(dest)
 	var val []byte
 	if IsBinaryType(t) {
-		val, err = ConvertToBytes(ctx, v, t, dest)
+		val, _, err = ConvertToBytes(ctx, v, t, dest)
 		if err != nil {
 			return sqltypes.Value{}, err
 		}
@@ -766,7 +758,10 @@ func (t StringType) SQL(ctx *sql.Context, dest []byte, v interface{}) (sqltypes.
 				valueBytes = valueBytes[start+1:]
 			}
 		default:
-			valueBytes, err = ConvertToBytes(ctx, v, t, dest)
+			valueBytes, _, err = ConvertToBytes(ctx, v, t, dest)
+			if err != nil {
+				return sqltypes.Value{}, err
+			}
 		}
 		if t.baseType == sqltypes.Binary {
 			val = append(val, make([]byte, int(t.maxCharLength)-len(val))...)
@@ -786,7 +781,7 @@ func (t StringType) SQL(ctx *sql.Context, dest []byte, v interface{}) (sqltypes.
 			if len(snippet) > 50 {
 				snippet = snippet[:50]
 			}
-			snippetStr := strings2.ToValidUTF8(string(snippet), string(utf8.RuneError))
+			snippetStr := strings.ToValidUTF8(string(snippet), string(utf8.RuneError))
 			return sqltypes.Value{}, sql.ErrCharSetFailedToEncode.New(resultCharset.Name(), utf8.ValidString(snippetStr), snippet)
 		}
 		val = encodedBytes
@@ -819,7 +814,7 @@ func (t StringType) SQLValue(ctx *sql.Context, v sql.Value, dest []byte) (sqltyp
 		if len(v.Val) > 50 {
 			v.Val = v.Val[:50]
 		}
-		snippetStr := strings2.ToValidUTF8(string(v.Val), string(utf8.RuneError))
+		snippetStr := strings.ToValidUTF8(string(v.Val), string(utf8.RuneError))
 		return sqltypes.Value{}, sql.ErrCharSetFailedToEncode.New(charset.Name(), utf8.ValidString(snippetStr), v.Val)
 	}
 
@@ -931,6 +926,14 @@ func (t StringType) MaxByteLength() int64 {
 // IsStringType implements the sql.StringType interface.
 func (t StringType) IsStringType() bool {
 	return true
+}
+
+// FormatColumnDefault implements [sql.ColumnDefaultFormatter].
+func (StringType) FormatColumnDefault(val interface{}) (string, bool) {
+	if b, ok := val.([]uint8); ok {
+		return fmt.Sprintf("0x%x", b), true
+	}
+	return "", false
 }
 
 // TODO: move me

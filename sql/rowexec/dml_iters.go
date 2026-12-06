@@ -15,6 +15,7 @@
 package rowexec
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -139,7 +140,7 @@ func (i *triggerBlockIter) Next(ctx *sql.Context) (sql.Row, error) {
 			// We only return the result of a trigger block statement in certain cases, specifically when we are setting the
 			// value of new.field, so that the wrapping iterator can use it for the insert / update. Otherwise, this iterator
 			// always returns its input row.
-			if shouldUseTriggerStatementForReturnRow(s) {
+			if shouldUseTriggerStatementForReturnRow(ctx, s) {
 				row = newRow[len(newRow)/2:]
 			}
 		}
@@ -152,13 +153,13 @@ func (i *triggerBlockIter) Next(ctx *sql.Context) (sql.Row, error) {
 // shouldUseTriggerStatementForReturnRow returns whether the statement has Set node that contains GetField expression,
 // which means whether there is column value update. The Set node can be inside other nodes, so need to inspect all nodes
 // of the given node.
-func shouldUseTriggerStatementForReturnRow(stmt sql.Node) bool {
+func shouldUseTriggerStatementForReturnRow(ctx *sql.Context, stmt sql.Node) bool {
 	hasSetField := false
-	transform.InspectWithOpaque(stmt, func(n sql.Node) bool {
+	transform.InspectWithOpaque(ctx, stmt, func(ctx *sql.Context, n sql.Node) bool {
 		switch logic := n.(type) {
 		case *plan.Set:
 			for _, expr := range logic.Exprs {
-				sql.Inspect(expr.(*expression.SetField).LeftChild, func(e sql.Expression) bool {
+				sql.Inspect(ctx, expr.(*expression.SetField).LeftChild, func(ctx *sql.Context, e sql.Expression) bool {
 					if _, ok := e.(*expression.GetField); ok {
 						hasSetField = true
 						return false
@@ -178,9 +179,9 @@ func (i *triggerBlockIter) Close(*sql.Context) error {
 }
 
 type triggerIter struct {
+	onDupRowSize   int
 	child          sql.RowIter
 	executionLogic sql.Node
-	ctx            *sql.Context
 	b              *BaseBuilder
 	triggerTime    plan.TriggerTime
 	triggerEvent   plan.TriggerEvent
@@ -189,8 +190,8 @@ type triggerIter struct {
 // prependRowInPlanForTriggerExecution returns a transformation function that prepends the row given to any row source in a query
 // plan. Any source of rows, as well as any node that alters the schema of its children, will be wrapped so that its
 // result rows are prepended with the row given.
-func prependRowInPlanForTriggerExecution(row sql.Row) func(c transform.Context) (sql.Node, transform.TreeIdentity, error) {
-	return func(c transform.Context) (sql.Node, transform.TreeIdentity, error) {
+func prependRowInPlanForTriggerExecution(ctx *sql.Context, row sql.Row) func(ctx *sql.Context, c transform.Context) (sql.Node, transform.TreeIdentity, error) {
+	return func(ctx *sql.Context, c transform.Context) (sql.Node, transform.TreeIdentity, error) {
 		switch n := c.Node.(type) {
 		case *plan.Project:
 			// Only prepend rows for projects that aren't the input to inserts and other triggers
@@ -203,7 +204,7 @@ func prependRowInPlanForTriggerExecution(row sql.Row) func(c transform.Context) 
 		case *plan.ResolvedTable, *plan.IndexedTableAccess:
 			return plan.NewPrependNode(n, row), transform.NewTree, nil
 		case *plan.Call:
-			newNode, same, err := transform.NodeWithCtx(n.Procedure, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(row))
+			newNode, same, err := transform.NodeWithCtx(ctx, n.Procedure, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(ctx, row))
 			if err != nil {
 				return nil, transform.SameTree, err
 			}
@@ -212,7 +213,7 @@ func prependRowInPlanForTriggerExecution(row sql.Row) func(c transform.Context) 
 			}
 			return n.WithProcedure(newNode.(*plan.Procedure)), transform.NewTree, nil
 		case *plan.InsertInto:
-			newNode, same, err := transform.NodeWithCtx(n.Source, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(row))
+			newNode, same, err := transform.NodeWithCtx(ctx, n.Source, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(ctx, row))
 			if err != nil {
 				return nil, transform.SameTree, err
 			}
@@ -221,7 +222,7 @@ func prependRowInPlanForTriggerExecution(row sql.Row) func(c transform.Context) 
 			}
 			return n.WithSource(newNode), transform.NewTree, nil
 		case *plan.SubqueryAlias:
-			newNode, same, err := transform.NodeWithCtx(n.Child, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(row))
+			newNode, same, err := transform.NodeWithCtx(ctx, n.Child, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(ctx, row))
 			if err != nil {
 				return nil, transform.SameTree, err
 			}
@@ -235,7 +236,7 @@ func prependRowInPlanForTriggerExecution(row sql.Row) func(c transform.Context) 
 	}
 }
 
-func prependRowForTriggerExecutionSelector(ctx transform.Context) bool {
+func prependRowForTriggerExecutionSelector(_ *sql.Context, ctx transform.Context) bool {
 	switch p := ctx.Parent.(type) {
 	case *plan.TriggerExecutor:
 		// don't nest prepends
@@ -251,16 +252,27 @@ func (t *triggerIter) Next(ctx *sql.Context) (row sql.Row, returnErr error) {
 		return nil, err
 	}
 
+	// A duplicate returns OLD+NEW and must not also fire AFTER INSERT.
+	if t.onDupRowSize > 0 && len(childRow) == 2*t.onDupRowSize {
+		return childRow, nil
+	}
+
 	// Wrap the execution logic with the current child row before executing it.
-	logic, _, err := transform.NodeWithCtx(t.executionLogic, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(childRow))
+	logic, _, err := transform.NodeWithCtx(ctx, t.executionLogic, prependRowForTriggerExecutionSelector, prependRowInPlanForTriggerExecution(ctx, childRow))
 	if err != nil {
 		return nil, err
 	}
 
-	// We don't do anything interesting with this subcontext yet, but it's a good idea to cancel it independently of the
-	// parent context if something goes wrong in trigger execution.
-	ctx, cancelFunc := t.ctx.NewSubContext()
+	// Cancel the trigger's context independently of the parent context if something goes wrong in trigger execution.
+	// The trigger body, and any procedure it calls, runs as part of this statement.
+	ctx, cancelFunc := ctx.NewSubContext()
 	defer cancelFunc()
+	ctx = ctx.WithSubStatement()
+
+	// Trigger body statements commit with the enclosing statement.
+	ignoreAutoCommit := ctx.GetIgnoreAutoCommit()
+	ctx.SetIgnoreAutoCommit(true)
+	defer ctx.SetIgnoreAutoCommit(ignoreAutoCommit)
 
 	logicIter, err := t.b.buildNodeExec(ctx, logic, childRow)
 	if err != nil {
@@ -269,7 +281,7 @@ func (t *triggerIter) Next(ctx *sql.Context) (row sql.Row, returnErr error) {
 	logicIter = withSafepointPeriodicallyIter(logicIter)
 
 	defer func() {
-		err := logicIter.Close(t.ctx)
+		err := logicIter.Close(ctx)
 		if returnErr == nil {
 			returnErr = err
 		}
@@ -293,7 +305,7 @@ func (t *triggerIter) Next(ctx *sql.Context) (row sql.Row, returnErr error) {
 
 	// For some logic statements, we want to return the result of the logic operation as our row, e.g. a Set that alters
 	// the fields of the new row
-	if ok, returnRow := shouldUseLogicResult(logic, logicRow); ok {
+	if ok, returnRow := shouldUseLogicResult(ctx, logic, logicRow); ok {
 		return returnRow, nil
 	}
 
@@ -314,13 +326,13 @@ func (t *triggerIter) getReturningRow(ctx *sql.Context, row sql.Row) (sql.Row, e
 	return nil, nil, false
 }
 
-func shouldUseLogicResult(logic sql.Node, row sql.Row) (bool, sql.Row) {
+func shouldUseLogicResult(ctx *sql.Context, logic sql.Node, row sql.Row) (bool, sql.Row) {
 	switch logic := logic.(type) {
 	// TODO: are there other statement types that we should use here?
 	case *plan.Set:
 		hasSetField := false
 		for _, expr := range logic.Exprs {
-			sql.Inspect(expr.(*expression.SetField).LeftChild, func(e sql.Expression) bool {
+			sql.Inspect(ctx, expr.(*expression.SetField).LeftChild, func(ctx *sql.Context, e sql.Expression) bool {
 				if _, ok := e.(*expression.GetField); ok {
 					hasSetField = true
 					return false
@@ -331,13 +343,13 @@ func shouldUseLogicResult(logic sql.Node, row sql.Row) (bool, sql.Row) {
 		return hasSetField, row[len(row)/2:]
 	case *plan.TriggerBeginEndBlock:
 		hasSetField := false
-		transform.InspectWithOpaque(logic, func(n sql.Node) bool {
+		transform.InspectWithOpaque(ctx, logic, func(ctx *sql.Context, n sql.Node) bool {
 			set, ok := n.(*plan.Set)
 			if !ok {
 				return true
 			}
 			for _, expr := range set.Exprs {
-				sql.Inspect(expr.(*expression.SetField).LeftChild, func(e sql.Expression) bool {
+				sql.Inspect(ctx, expr.(*expression.SetField).LeftChild, func(ctx *sql.Context, e sql.Expression) bool {
 					if _, ok := e.(*expression.GetField); ok {
 						hasSetField = true
 						return false
@@ -369,7 +381,7 @@ type updateIgnoreAccumulatorRowHandler interface {
 }
 
 type insertRowHandler struct {
-	lastInsertIdGetter        func(row sql.Row) int64
+	lastInsertIdGetter        func(row sql.Row) (int64, error)
 	rowsAffected              int
 	lastInsertId              uint64
 	updatedAutoIncrementValue bool
@@ -380,7 +392,11 @@ func (i *insertRowHandler) handleRowUpdate(ctx *sql.Context, row sql.Row) error 
 	if !i.updatedAutoIncrementValue {
 		i.updatedAutoIncrementValue = true
 		if i.lastInsertIdGetter != nil {
-			i.lastInsertId = uint64(i.lastInsertIdGetter(row))
+			val, err := i.lastInsertIdGetter(row)
+			if err != nil {
+				return err
+			}
+			i.lastInsertId = uint64(val)
 		}
 	}
 	return nil
@@ -420,9 +436,9 @@ func (r *replaceRowHandler) okResult() types.OkResult {
 }
 
 type onDuplicateUpdateHandler struct {
-	schema                    sql.Schema
-	rowsAffected              int
-	clientFoundRowsCapability bool
+	schema       sql.Schema
+	rowsAffected int
+	countMode    updateRowCountMode
 }
 
 func (o *onDuplicateUpdateHandler) handleRowUpdate(ctx *sql.Context, row sql.Row) error {
@@ -433,15 +449,20 @@ func (o *onDuplicateUpdateHandler) handleRowUpdate(ctx *sql.Context, row sql.Row
 		return nil
 	}
 
-	// TODO: This check is already being done in insertIter.handleOnDuplicateKeyUpdate to check if derived updates need
-	//  to be applied
-	// Otherwise (a row was updated), increment by 2 if the row changed, 0 if not
+	// PostgreSQL counts each inserted or updated row once.
+	if o.countMode == countMatchedRowsOnce {
+		o.rowsAffected++
+		return nil
+	}
+
+	// MySQL counts a changed duplicate update as two rows. CLIENT_FOUND_ROWS
+	// changes the unchanged case from zero to one.
+
 	oldRow := row[:len(row)/2]
 	newRow := row[len(row)/2:]
 	if equals, err := oldRow.Equals(ctx, newRow, o.schema); err == nil {
 		if equals {
-			// Ig the CLIENT_FOUND_ROWS capabilities flag is set, increment by 1 if a row stays the same.
-			if o.clientFoundRowsCapability {
+			if o.countMode == countMatchedRowsWithChangedDuplicatesTwice {
 				o.rowsAffected++
 			}
 		} else {
@@ -459,16 +480,16 @@ func (o *onDuplicateUpdateHandler) okResult() types.OkResult {
 }
 
 type updateRowHandler struct {
-	schema                    sql.Schema
-	rowsMatched               int
-	rowsAffected              int
-	clientFoundRowsCapability bool
+	schema                   sql.Schema
+	rowsMatched              int
+	rowsAffected             int
+	countMatchedRowsOnUpdate bool
 }
 
 func (u *updateRowHandler) handleRowUpdate(ctx *sql.Context, row sql.Row) error {
 	u.rowsMatched++
 
-	// TODO: This check is already being done in applyUpdateExpressionsWithIgnore to check if derived updates need to be
+	// TODO: This check is already being done by the update expression applier to check if derived updates need to be
 	//  applied
 	oldRow := row[:len(row)/2]
 	newRow := row[len(row)/2:]
@@ -493,7 +514,7 @@ func (u *updateRowHandler) handleRowUpdateWithIgnore(ctx *sql.Context, row sql.R
 
 func (u *updateRowHandler) okResult() types.OkResult {
 	affected := u.rowsAffected
-	if u.clientFoundRowsCapability {
+	if u.countMatchedRowsOnUpdate {
 		affected = u.rowsMatched
 	}
 	return types.OkResult{
@@ -512,11 +533,12 @@ func (u *updateRowHandler) RowsMatched() int64 {
 
 // updateJoinRowHandler handles row update count for all UPDATEs that use a JOIN.
 type updateJoinRowHandler struct {
-	tableMap     map[string]sql.Schema
-	updaterMap   map[string]sql.RowUpdater
-	joinSchema   sql.Schema
-	rowsMatched  int
-	rowsAffected int
+	tableMap                 map[string]sql.Schema
+	updateTargets            map[string]sql.Node
+	joinSchema               sql.Schema
+	rowsMatched              int
+	rowsAffected             int
+	countMatchedRowsOnUpdate bool
 }
 
 // handleRowMatched is called when an update join's source returns a row
@@ -531,7 +553,7 @@ func (u *updateJoinRowHandler) handleRowUpdate(ctx *sql.Context, row sql.Row) er
 	tableToOldRow := plan.SplitRowIntoTableRowMap(oldJoinRow, u.joinSchema)
 	tableToNewRow := plan.SplitRowIntoTableRowMap(newJoinRow, u.joinSchema)
 
-	for tableName, _ := range u.updaterMap {
+	for tableName := range u.updateTargets {
 		tableOldRow := tableToOldRow[tableName]
 		tableNewRow := tableToNewRow[tableName]
 		if equals, err := tableOldRow.Equals(ctx, tableNewRow, u.tableMap[tableName]); err == nil {
@@ -546,8 +568,12 @@ func (u *updateJoinRowHandler) handleRowUpdate(ctx *sql.Context, row sql.Row) er
 }
 
 func (u *updateJoinRowHandler) okResult() types.OkResult {
+	affected := u.rowsAffected
+	if u.countMatchedRowsOnUpdate {
+		affected = u.rowsMatched
+	}
 	return types.OkResult{
-		RowsAffected: uint64(u.rowsAffected),
+		RowsAffected: uint64(affected),
 		Info: plan.UpdateInfo{
 			Matched:  u.rowsMatched,
 			Updated:  u.rowsAffected,
@@ -579,35 +605,36 @@ type accumulatorIter struct {
 	once             sync.Once
 }
 
-func getRowHandler(clientFoundRowsToggled bool, iter sql.RowIter) accumulatorRowHandler {
+func getRowHandler(countMode updateRowCountMode, iter sql.RowIter) accumulatorRowHandler {
 	switch i := iter.(type) {
 	case *plan.TableEditorIter:
-		return getRowHandler(clientFoundRowsToggled, i.InnerIter())
+		return getRowHandler(countMode, i.InnerIter())
 	case *plan.CheckpointingTableEditorIter:
-		return getRowHandler(clientFoundRowsToggled, i.InnerIter())
+		return getRowHandler(countMode, i.InnerIter())
 	case *ProjectIter:
-		return getRowHandler(clientFoundRowsToggled, i.childIter)
+		return getRowHandler(countMode, i.childIter)
 	case *triggerIter:
-		return getRowHandler(clientFoundRowsToggled, i.child)
+		return getRowHandler(countMode, i.child)
 	case *blockIter:
-		return getRowHandler(clientFoundRowsToggled, i.repIter)
+		return getRowHandler(countMode, i.repIter)
 	case *updateIter:
 		// it's possible that there's an updateJoinIter that's not the immediate child of updateIter
-		rowHandler := getRowHandler(clientFoundRowsToggled, i.childIter)
+		rowHandler := getRowHandler(countMode, i.childIter)
 		if rowHandler != nil {
 			return rowHandler
 		}
 		sch := i.schema
-		// special case for foreign keys; plan.ForeignKeyHandler.Schema() returns original schema
-		if fkHandler, isFk := i.updater.(*plan.ForeignKeyHandler); isFk {
-			sch = fkHandler.Sch
+		// special case for foreign keys; plan.ForeignKeyHandler.Schema(ctx) returns original schema
+		if fkEditor, isFk := i.updater.(*plan.ForeignKeyHandlerEditor); isFk {
+			sch = fkEditor.Handler.Sch
 		}
-		return &updateRowHandler{schema: sch, clientFoundRowsCapability: clientFoundRowsToggled}
+		return &updateRowHandler{schema: sch, countMatchedRowsOnUpdate: countMode != countChangedRows}
 	case *updateJoinIter:
 		rowHandler := &updateJoinRowHandler{
-			joinSchema: i.joinSchema,
-			tableMap:   plan.RecreateTableSchemaFromJoinSchema(i.joinSchema),
-			updaterMap: i.updaters,
+			joinSchema:               i.joinSchema,
+			tableMap:                 plan.RecreateTableSchemaFromJoinSchema(i.joinSchema),
+			updateTargets:            i.updateTargets,
+			countMatchedRowsOnUpdate: countMode != countChangedRows,
 		}
 		i.accumulator = rowHandler
 		return rowHandler
@@ -616,7 +643,7 @@ func getRowHandler(clientFoundRowsToggled bool, iter sql.RowIter) accumulatorRow
 			return &replaceRowHandler{}
 		}
 		if i.updater != nil {
-			return &onDuplicateUpdateHandler{schema: i.schema, clientFoundRowsCapability: clientFoundRowsToggled}
+			return &onDuplicateUpdateHandler{schema: i.schema, countMode: countMode}
 		}
 		return &insertRowHandler{
 			lastInsertIdGetter: i.getAutoIncVal,
@@ -628,11 +655,11 @@ func getRowHandler(clientFoundRowsToggled bool, iter sql.RowIter) accumulatorRow
 	}
 }
 
-func AddAccumulatorIter(ctx *sql.Context, iter sql.RowIter) (sql.RowIter, sql.Schema) {
+func AddAccumulatorIter(ctx *sql.Context, iter sql.RowIter, countMatchedRowsOnUpdate bool) (sql.RowIter, sql.Schema) {
 	switch i := iter.(type) {
 	case sql.MutableRowIter:
 		childIter := i.GetChildIter()
-		childIter, sch := AddAccumulatorIter(ctx, childIter)
+		childIter, sch := AddAccumulatorIter(ctx, childIter, countMatchedRowsOnUpdate)
 		return i.WithChildIter(childIter), sch
 	case *plan.TableEditorIter:
 		// If the TableEditorIter has RETURNING expressions, then we do NOT actually add the accumulatorIter
@@ -668,7 +695,7 @@ func AddAccumulatorIter(ctx *sql.Context, iter sql.RowIter) (sql.RowIter, sql.Sc
 			}
 		}
 	}
-	return defaultAccumulatorIter(ctx, iter)
+	return defaultAccumulatorIter(ctx, iter, countMatchedRowsOnUpdate)
 }
 
 func withSafepointPeriodicallyIter(child sql.RowIter) *safepointPeriodicallyIter {
@@ -709,9 +736,8 @@ func (i *safepointPeriodicallyIter) Close(ctx *sql.Context) error {
 }
 
 // defaultAccumulatorIter returns the default accumulator iter for a DML node
-func defaultAccumulatorIter(ctx *sql.Context, iter sql.RowIter) (sql.RowIter, sql.Schema) {
-	clientFoundRowsToggled := (ctx.Client().Capabilities & mysql.CapabilityClientFoundRows) > 0
-	rowHandler := getRowHandler(clientFoundRowsToggled, iter)
+func defaultAccumulatorIter(ctx *sql.Context, iter sql.RowIter, countMatchedRowsOnUpdate bool) (sql.RowIter, sql.Schema) {
+	rowHandler := getRowHandler(currentUpdateCountMode(ctx, countMatchedRowsOnUpdate), iter)
 	if rowHandler == nil {
 		return iter, nil
 	}
@@ -719,6 +745,39 @@ func defaultAccumulatorIter(ctx *sql.Context, iter sql.RowIter) (sql.RowIter, sq
 		iter:             withSafepointPeriodicallyIter(iter),
 		updateRowHandler: rowHandler,
 	}, types.OkResultSchema
+}
+
+// updateRowCountMode controls UPDATE and duplicate-key UPDATE affected-row semantics.
+// The matched-row modes agree on ordinary UPDATE counts but differ when a
+// duplicate-key UPDATE changes a row. All three of these modes are necessary to support:
+// default MySQL behavior, MySQL behavior when CLIENT_FOUND_ROWS is set, and default
+// Postgres behavior.
+type updateRowCountMode uint8
+
+const (
+	// countChangedRows counts changed UPDATE rows; INSERT ON DUPLICATE UPDATE counts
+	// as two when changed and zero when unchanged. This is MySQL's default.
+	countChangedRows updateRowCountMode = iota
+
+	// countMatchedRowsWithChangedDuplicatesTwice counts matched UPDATE rows;
+	// duplicate updates count two when changed and one when unchanged. MySQL
+	// selects this mode when CLIENT_FOUND_ROWS is set.
+	countMatchedRowsWithChangedDuplicatesTwice
+
+	// countMatchedRowsOnce counts each matched UPDATE or conflict-updated row
+	// once, whether its values changed or not. PostgreSQL uses this mode.
+	countMatchedRowsOnce
+)
+
+// currentUpdateCountMode returns the update row couunt mode that should be used for the active query.
+func currentUpdateCountMode(ctx *sql.Context, countMatchedRowsOnUpdate bool) updateRowCountMode {
+	if countMatchedRowsOnUpdate {
+		return countMatchedRowsOnce
+	}
+	if ctx.Client().Capabilities&mysql.CapabilityClientFoundRows != 0 {
+		return countMatchedRowsWithChangedDuplicatesTwice
+	}
+	return countChangedRows
 }
 
 func (a *accumulatorIter) Next(ctx *sql.Context) (r sql.Row, err error) {
@@ -805,21 +864,25 @@ type matchingAccumulator interface {
 }
 
 type updateSourceIter struct {
+	applier     sql.UpdateExpressionApplier
 	childIter   sql.RowIter
 	updateExprs *plan.UpdateExprs
 	tableSchema sql.Schema
+	rowNumber   int64
 	ignore      bool
 }
 
+// Next implements [sql.RowIter].
 func (u *updateSourceIter) Next(ctx *sql.Context) (sql.Row, error) {
 	oldRow, err := u.childIter.Next(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	newRow, err := applyUpdateExpressionsWithIgnore(ctx, u.updateExprs, u.tableSchema, oldRow, u.ignore)
+	u.rowNumber++
+	newRow, err := u.applier.ApplyRowUpdate(ctx, u.updateExprs, u.tableSchema, oldRow, u.ignore)
 	if err != nil {
-		return nil, err
+		return nil, withRowNumber(err, u.rowNumber)
 	}
 
 	// Reduce the row to the length of the schema. The length can differ when some update values come from an outer
@@ -837,4 +900,18 @@ func (u *updateSourceIter) Next(ctx *sql.Context) (sql.Row, error) {
 
 func (u *updateSourceIter) Close(ctx *sql.Context) error {
 	return u.childIter.Close(ctx)
+}
+
+// withRowNumber rewrites a [sql.WrappedTypeConversionError] whose cause is
+// row-scoped so the error includes the statement's 1-based row number.
+//
+// Expression evaluation knows the target column name but not the row's
+// position in the statement, so callers that track row position attach it here.
+func withRowNumber(err error, rowNumber int64) error {
+	var wtce sql.WrappedTypeConversionError
+	if errors.As(err, &wtce) && (sql.ErrLengthBeyondLimit.Is(wtce.Err) || sql.ErrDataTooLongForColumn.Is(wtce.Err)) {
+		wtce.Err = sql.ErrDataTooLongForColumn.New(wtce.ColumnName, rowNumber)
+		return wtce
+	}
+	return err
 }

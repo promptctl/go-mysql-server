@@ -36,6 +36,7 @@ type AlterEvent struct {
 	scheduler      sql.EventScheduler
 
 	ddlNode
+	ctx *sql.Context
 
 	Starts *OnScheduleTimestamp
 	Ends   *OnScheduleTimestamp
@@ -63,6 +64,7 @@ type AlterEvent struct {
 
 // NewAlterEvent returns a *AlterEvent node.
 func NewAlterEvent(
+	ctx *sql.Context,
 	db sql.Database,
 	es sql.EventScheduler,
 	name, definer string,
@@ -83,6 +85,7 @@ func NewAlterEvent(
 ) *AlterEvent {
 	return &AlterEvent{
 		ddlNode:          ddlNode{db},
+		ctx:              ctx,
 		scheduler:        es,
 		EventName:        name,
 		Definer:          definer,
@@ -148,7 +151,7 @@ func (a *AlterEvent) String() string {
 	}
 
 	if a.AlterDefinition {
-		stmt = fmt.Sprintf("%s DO %s", stmt, sql.DebugString(a.DefinitionNode))
+		stmt = fmt.Sprintf("%s DO %s", stmt, sql.DebugString(a.ctx, a.DefinitionNode))
 	}
 
 	return stmt
@@ -178,7 +181,7 @@ func (a *AlterEvent) Resolved() bool {
 }
 
 // Schema implements the sql.Node interface.
-func (a *AlterEvent) Schema() sql.Schema {
+func (a *AlterEvent) Schema(ctx *sql.Context) sql.Schema {
 	return types.OkResultSchema
 }
 
@@ -195,7 +198,7 @@ func (a *AlterEvent) Children() []sql.Node {
 }
 
 // WithChildren implements the sql.Node interface.
-func (a *AlterEvent) WithChildren(children ...sql.Node) (sql.Node, error) {
+func (a *AlterEvent) WithChildren(ctx *sql.Context, children ...sql.Node) (sql.Node, error) {
 	if len(children) > 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(a, len(children), "0 or 1")
 	}
@@ -234,7 +237,7 @@ func (a *AlterEvent) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter, error)
 	}
 	var err error
 	ed := a.Event
-	eventAlteredTime := ctx.QueryTime()
+	eventAlteredTime := ctx.QueryTime().Truncate(time.Second)
 	sysTz := sql.SystemTimezoneOffset()
 	ed.LastAltered = eventAlteredTime
 	ed.Definer = a.Definer
@@ -252,14 +255,10 @@ func (a *AlterEvent) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter, error)
 			ed.Ends = time.Time{}
 			ed.HasEnds = false
 		} else {
-			delta, err := a.Every.EvalDelta(ctx, nil)
+			ed.ExecuteEvery, err = evalExecuteEvery(ctx, a.Every)
 			if err != nil {
 				return nil, err
 			}
-			interval := sql.NewEveryInterval(delta.Years, delta.Months, delta.Days, delta.Hours, delta.Minutes, delta.Seconds)
-			iVal, iField := interval.GetIntervalValAndField()
-			ed.ExecuteEvery = fmt.Sprintf("%s %s", iVal, iField)
-
 			if a.Starts != nil {
 				ed.Starts, err = a.Starts.EvalTime(ctx, sysTz)
 				if err != nil {
@@ -288,16 +287,24 @@ func (a *AlterEvent) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter, error)
 		ed.Name = a.RenameToName
 	}
 	if a.AlterStatus {
-		// TODO: support DISABLE ON SLAVE event status
-		if a.Status == sql.EventStatus_DisableOnSlave && ctx != nil && ctx.Session != nil {
-			ctx.Session.Warn(&sql.Warning{
-				Level:   "Warning",
-				Code:    mysql.ERNotSupportedYet,
-				Message: fmt.Sprintf("DISABLE ON SLAVE status is not supported yet, used DISABLE status instead."),
-			})
+		switch a.Status {
+		case sql.EventStatus_Enable:
+			// If event status was previously NOT Enabled, enable if the next execution time does not overflow Datetime
+			if ed.Status != sql.EventStatus_Enable.String() {
+				if _, _, overflowed, err := ed.NextExecutionTime(eventAlteredTime); err != nil {
+					return nil, err
+				} else if overflowed {
+					ctx.Warn(mysql.ErrWrongValueForType, "%s", sql.ErrDatetimeFieldOverflow.New().Error())
+				} else {
+					ed.Status = sql.EventStatus_Enable.String()
+				}
+			}
+		case sql.EventStatus_Disable:
 			ed.Status = sql.EventStatus_Disable.String()
-		} else {
-			ed.Status = a.Status.String()
+		case sql.EventStatus_DisableOnSlave:
+			// TODO: support DISABLE ON SLAVE event status
+			ctx.Warn(mysql.ERNotSupportedYet, "%s", sql.ErrDisableOnSlaveUnsupported.New().Error())
+			ed.Status = sql.EventStatus_Disable.String()
 		}
 	}
 	if a.AlterComment {
@@ -319,28 +326,28 @@ func (a *AlterEvent) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter, error)
 
 // Expressions implements the sql.Expressioner interface.
 func (a *AlterEvent) Expressions() []sql.Expression {
-	if a.AlterOnSchedule {
-		if a.At != nil {
-			return []sql.Expression{a.At}
-		} else {
-			if a.Starts == nil && a.Ends == nil {
-				return []sql.Expression{a.Every}
-			} else if a.Starts == nil {
-				return []sql.Expression{a.Every, a.Ends}
-			} else if a.Ends == nil {
-				return []sql.Expression{a.Every, a.Starts}
-			} else {
-				return []sql.Expression{a.Every, a.Starts, a.Ends}
-			}
-		}
+	if !a.AlterOnSchedule {
+		return nil
 	}
-	return nil
+	if a.At != nil {
+		return []sql.Expression{a.At}
+	}
+	if a.Starts == nil && a.Ends == nil {
+		return []sql.Expression{a.Every}
+	}
+	if a.Starts == nil {
+		return []sql.Expression{a.Every, a.Ends}
+	}
+	if a.Ends == nil {
+		return []sql.Expression{a.Every, a.Starts}
+	}
+	return []sql.Expression{a.Every, a.Starts, a.Ends}
 }
 
 // WithExpressions implements the sql.Expressioner interface.
-func (a *AlterEvent) WithExpressions(e ...sql.Expression) (sql.Node, error) {
-	if len(e) > 3 {
-		return nil, sql.ErrInvalidChildrenNumber.New(a, len(e), "up to 3")
+func (a *AlterEvent) WithExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.Node, error) {
+	if len(exprs) > 3 {
+		return nil, sql.ErrInvalidChildrenNumber.New(a, len(exprs), "up to 3")
 	}
 
 	if !a.AlterOnSchedule {
@@ -349,23 +356,23 @@ func (a *AlterEvent) WithExpressions(e ...sql.Expression) (sql.Node, error) {
 
 	na := *a
 	if a.At != nil {
-		ts, ok := e[0].(*OnScheduleTimestamp)
+		ts, ok := exprs[0].(*OnScheduleTimestamp)
 		if !ok {
-			return nil, fmt.Errorf("expected `*OnScheduleTimestamp` but got `%T`", e[0])
+			return nil, fmt.Errorf("expected `*OnScheduleTimestamp` but got `%T`", exprs[0])
 		}
 		na.At = ts
 	} else {
-		every, ok := e[0].(*expression.Interval)
+		every, ok := exprs[0].(*expression.Interval)
 		if !ok {
-			return nil, fmt.Errorf("expected `*expression.Interval` but got `%T`", e[0])
+			return nil, fmt.Errorf("expected `*expression.Interval` but got `%T`", exprs[0])
 		}
 		na.Every = every
 
 		var ts *OnScheduleTimestamp
-		if len(e) > 1 {
-			ts, ok = e[1].(*OnScheduleTimestamp)
+		if len(exprs) > 1 {
+			ts, ok = exprs[1].(*OnScheduleTimestamp)
 			if !ok {
-				return nil, fmt.Errorf("expected `*OnScheduleTimestamp` but got `%T`", e[1])
+				return nil, fmt.Errorf("expected `*OnScheduleTimestamp` but got `%T`", exprs[1])
 			}
 			if a.Starts != nil {
 				na.Starts = ts
@@ -374,10 +381,10 @@ func (a *AlterEvent) WithExpressions(e ...sql.Expression) (sql.Node, error) {
 			}
 		}
 
-		if len(e) == 3 {
-			ts, ok = e[2].(*OnScheduleTimestamp)
+		if len(exprs) == 3 {
+			ts, ok = exprs[2].(*OnScheduleTimestamp)
 			if !ok {
-				return nil, fmt.Errorf("expected `*OnScheduleTimestamp` but got `%T`", e[2])
+				return nil, fmt.Errorf("expected `*OnScheduleTimestamp` but got `%T`", exprs[2])
 			}
 			na.Ends = ts
 		}

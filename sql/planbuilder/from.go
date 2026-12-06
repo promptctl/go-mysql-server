@@ -16,6 +16,7 @@ package planbuilder
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	ast "github.com/dolthub/vitess/go/vt/sqlparser"
@@ -115,15 +116,15 @@ func (b *Builder) buildJoin(inScope *scope, te *ast.JoinTableExpr) (outScope *sc
 	if b.canConvertToCrossJoin(te) {
 		if rast, ok := te.RightExpr.(*ast.AliasedTableExpr); ok && rast.Lateral {
 			var err error
-			outScope.node, err = b.f.buildJoin(leftScope.node, rightScope.node, plan.JoinTypeLateralCross, nil)
+			outScope.node, err = b.f.buildJoin(b.ctx, leftScope.node, rightScope.node, plan.JoinTypeLateralCross, nil)
 			if err != nil {
 				b.handleErr(err)
 			}
 		} else if b.isLateral(te.RightExpr) {
-			outScope.node = plan.NewJoin(leftScope.node, rightScope.node, plan.JoinTypeLateralCross, nil)
+			outScope.node = plan.NewJoin(b.ctx, leftScope.node, rightScope.node, plan.JoinTypeLateralCross, nil)
 		} else {
 			b.qFlags.Set(sql.QFlagCrossJoin)
-			outScope.node = plan.NewCrossJoin(leftScope.node, rightScope.node)
+			outScope.node = plan.NewCrossJoin(b.ctx, leftScope.node, rightScope.node)
 		}
 		return
 	}
@@ -162,7 +163,7 @@ func (b *Builder) buildJoin(inScope *scope, te *ast.JoinTableExpr) (outScope *sc
 		b.handleErr(fmt.Errorf("unknown join type: %s", te.Join))
 	}
 	var err error
-	outScope.node, err = b.f.buildJoin(leftScope.node, rightScope.node, op, filter)
+	outScope.node, err = b.f.buildJoin(b.ctx, leftScope.node, rightScope.node, op, filter)
 	if err != nil {
 		b.handleErr(err)
 	}
@@ -257,9 +258,9 @@ func (b *Builder) buildUsingJoin(inScope, leftScope, rightScope *scope, te *ast.
 	// joining two tables with no common columns is just cross join
 	if len(te.Condition.Using) == 0 {
 		if b.isLateral(te.RightExpr) {
-			outScope.node = plan.NewJoin(leftScope.node, rightScope.node, plan.JoinTypeLateralCross, nil)
+			outScope.node = plan.NewJoin(b.ctx, leftScope.node, rightScope.node, plan.JoinTypeLateralCross, nil)
 		} else {
-			outScope.node = plan.NewCrossJoin(leftScope.node, rightScope.node)
+			outScope.node = plan.NewCrossJoin(b.ctx, leftScope.node, rightScope.node)
 		}
 		return outScope
 	}
@@ -267,11 +268,11 @@ func (b *Builder) buildUsingJoin(inScope, leftScope, rightScope *scope, te *ast.
 	switch strings.ToLower(te.Join) {
 	// TODO handle ast.FullOuterJoinStr, ast.NaturalFullJoinStr case https://github.com/dolthub/dolt/issues/10295
 	case ast.JoinStr, ast.NaturalJoinStr:
-		outScope.node = plan.NewInnerJoin(leftScope.node, rightScope.node, filter)
+		outScope.node = plan.NewInnerJoin(b.ctx, leftScope.node, rightScope.node, filter)
 	case ast.LeftJoinStr, ast.NaturalLeftJoinStr:
-		outScope.node = plan.NewLeftOuterJoin(leftScope.node, rightScope.node, filter)
+		outScope.node = plan.NewLeftOuterJoin(b.ctx, leftScope.node, rightScope.node, filter)
 	case ast.RightJoinStr, ast.NaturalRightJoinStr:
-		outScope.node = plan.NewLeftOuterJoin(rightScope.node, leftScope.node, filter)
+		outScope.node = plan.NewLeftOuterJoin(b.ctx, rightScope.node, leftScope.node, filter)
 	default:
 		b.handleErr(fmt.Errorf("unknown using join type: %s", te.Join))
 	}
@@ -285,21 +286,34 @@ func (b *Builder) buildDataSource(inScope *scope, te ast.TableExpr) (outScope *s
 	// build individual table, collect column definitions
 	switch t := (te).(type) {
 	case *ast.AliasedTableExpr:
-		if err := b.cat.AuthorizationHandler().HandleAuth(b.ctx, b.authQueryState, t.Auth); err != nil && b.authEnabled {
-			b.handleErr(err)
+		var cteScope *scope
+		e, isTableName := t.Expr.(ast.TableName)
+		if isTableName {
+			cteScope = inScope.getCte(strings.ToLower(e.Name.String()))
+		}
+		resolvedAuth, checksResolvedTables := b.cat.AuthorizationHandler().(sql.ResolvedTableAuthorizationHandler)
+		if b.authEnabled && (!isTableName || (cteScope == nil && !checksResolvedTables)) {
+			if err := b.cat.AuthorizationHandler().HandleAuth(b.ctx, b.authQueryState, t.Auth); err != nil {
+				b.handleErr(err)
+			}
 		}
 		switch e := t.Expr.(type) {
 		case ast.TableName:
 			tableName := strings.ToLower(e.Name.String())
 			tAlias := strings.ToLower(t.As.String())
-			if cteScope := inScope.getCte(tableName); cteScope != nil {
-				outScope = cteScope.aliasCte(tAlias)
+			if cteScope != nil {
+				outScope = cteScope.aliasCte(b.ctx, tAlias)
 				outScope.parent = inScope
 			} else {
 				var ok bool
 				outScope, ok = b.buildTablescan(inScope, e, t.AsOf)
 				if !ok {
 					b.handleErr(sql.ErrTableNotFound.New(tableName))
+				}
+				if b.authEnabled && checksResolvedTables {
+					if err := resolvedAuth.HandleResolvedTableAuth(b.ctx, b.authQueryState, t.Auth, outScope.node); err != nil {
+						b.handleErr(err)
+					}
 				}
 			}
 			if tAlias != "" {
@@ -336,6 +350,12 @@ func (b *Builder) buildDataSource(inScope *scope, te ast.TableExpr) (outScope *s
 				b.handleErr(err)
 			}
 
+			if !b.overrides.PermitDerivedTableDuplicateColumnNames {
+				if col, ok := duplicateDerivedColumn(e.Select, renameCols); ok {
+					b.handleErr(sql.ErrDuplicateColumn.New(col))
+				}
+			}
+
 			outScope = inScope.push()
 			tabId := outScope.addTable(sq.Name())
 
@@ -355,6 +375,7 @@ func (b *Builder) buildDataSource(inScope *scope, te ast.TableExpr) (outScope *s
 					id:          0,
 					typ:         c.typ,
 					nullable:    c.nullable,
+					hidden:      c.hidden,
 				})
 				colSet.Add(sql.ColumnId(toId))
 				scopeMapping[sql.ColumnId(toId)] = c.scalarGf()
@@ -380,12 +401,12 @@ func (b *Builder) buildDataSource(inScope *scope, te ast.TableExpr) (outScope *s
 			}
 
 			outScope = inScope.push()
-			vdt := plan.NewValueDerivedTable(plan.NewValues(exprTuples), t.As.String())
+			vdt := plan.NewValueDerivedTable(b.ctx, plan.NewValues(exprTuples), t.As.String())
 			tableName := strings.ToLower(t.As.String())
 			tabId := outScope.addTable(tableName)
 			var cols sql.ColSet
-			for _, c := range vdt.Schema() {
-				id := outScope.newColumn(scopeColumn{col: c.Name, db: c.DatabaseSource, table: tableName, typ: c.Type, nullable: c.Nullable})
+			for _, c := range vdt.Schema(b.ctx) {
+				id := outScope.newColumn(scopeColumn{col: c.Name, db: c.DatabaseSource, table: tableName, typ: c.Type, nullable: c.Nullable, hidden: c.Hidden})
 				cols.Add(sql.ColumnId(id))
 			}
 			var renameCols []string
@@ -418,6 +439,39 @@ func (b *Builder) buildDataSource(inScope *scope, te ast.TableExpr) (outScope *s
 		b.handleErr(sql.ErrUnsupportedSyntax.New(ast.String(te)))
 	}
 	return
+}
+
+// duplicateDerivedColumn returns the first column name that a derived table gives to more than one of its output
+// columns, which MySQL rejects. Only names written by the user are considered: names produced by expanding a star
+// over a join may repeat.
+func duplicateDerivedColumn(sel ast.SelectStatement, renameCols []string) (string, bool) {
+	seen := make(map[string]struct{})
+	if len(renameCols) > 0 {
+		for _, col := range renameCols {
+			lowered := strings.ToLower(col)
+			if _, ok := seen[lowered]; ok {
+				return col, true
+			}
+			seen[lowered] = struct{}{}
+		}
+		return "", false
+	}
+	s, ok := sel.(*ast.Select)
+	if !ok {
+		return "", false
+	}
+	for _, se := range s.SelectExprs {
+		ae, ok := se.(*ast.AliasedExpr)
+		if !ok || ae.As.IsEmpty() {
+			continue
+		}
+		lowered := ae.As.Lowered()
+		if _, ok := seen[lowered]; ok {
+			return ae.As.String(), true
+		}
+		seen[lowered] = struct{}{}
+	}
+	return "", false
 }
 
 func columnsToStrings(cols ast.Columns) []string {
@@ -464,6 +518,19 @@ func (b *Builder) buildTableFunc(inScope *scope, t *ast.TableFuncExpr) (outScope
 		switch e := expr.(type) {
 		case *ast.AliasedExpr:
 			scalarExpr := b.buildScalar(inScope, e.Expr)
+			if sq, ok := scalarExpr.(*plan.Subquery); ok && b.canEvalTableFuncSubquery(inScope, sq) {
+				if nc := len(sq.Query.Schema(b.ctx)); nc != 1 {
+					b.handleErr(sql.ErrInvalidOperandColumns.New(1, nc))
+				}
+
+				val, err := b.subqueryEval(b.ctx, sq, &sql.QueryFlags{Flags: b.qFlags.Flags.Copy()})
+				if err != nil {
+					b.handleErr(err)
+				}
+
+				scalarExpr = expression.NewLiteral(val, sq.Type(b.ctx))
+			}
+
 			args = append(args, scalarExpr)
 		default:
 			b.handleErr(sql.ErrUnsupportedSyntax.New(ast.String(e)))
@@ -475,7 +542,7 @@ func (b *Builder) buildTableFunc(inScope *scope, t *ast.TableFuncExpr) (outScope
 	tableFunction, found := b.cat.TableFunction(b.ctx, utf.Name())
 	if !found {
 		// try getting regular function
-		f, funcFound := b.cat.Function(b.ctx, utf.Name())
+		f, funcFound := b.cat.Function(b.ctx, "", utf.Name())
 		if !funcFound {
 			b.handleErr(sql.ErrTableFunctionNotFound.New(utf.Name()))
 		}
@@ -529,9 +596,37 @@ func (b *Builder) buildTableFunc(inScope *scope, t *ast.TableFuncExpr) (outScope
 		}
 	}
 
+	if len(t.Columns) > 0 {
+		renameCols := columnsToStrings(t.Columns)
+		if len(renameCols) != len(newAlias.Schema(b.ctx)) {
+			b.handleErr(sql.ErrColumnCountMismatch.New())
+		}
+		tableAlias, ok := newAlias.(*plan.TableAlias)
+		if !ok {
+			b.handleErr(sql.ErrUnsupportedSyntax.New(ast.String(t)))
+		}
+		newAlias = tableAlias.WithColumnNames(renameCols)
+	} else if !t.Alias.IsEmpty() && b.overrides.ScalarFunctionAliasAsColumn {
+		// PostgreSQL uses a table alias as the column name as well when a scalar
+		// function appears in FROM without an explicit column alias list. Keep
+		// native table functions unchanged: their aliases name the relation only,
+		// especially when they return a record with named output columns.
+		if _, ok := newInstance.(*dtablefunctions.TableFunctionWrapper); ok {
+			// A regular function may still return a record with named OUT parameters.
+			// Only a single-column result uses the relation alias as its column name.
+			if len(newAlias.Schema(b.ctx)) == 1 {
+				tableAlias, ok := newAlias.(*plan.TableAlias)
+				if !ok {
+					b.handleErr(sql.ErrUnsupportedSyntax.New(ast.String(t)))
+				}
+				newAlias = tableAlias.WithColumnNames([]string{name})
+			}
+		}
+	}
+
 	tabId := outScope.addTable(name)
 	var colset sql.ColSet
-	for _, c := range newAlias.Schema() {
+	for _, c := range newAlias.Schema(b.ctx) {
 		id := outScope.newColumn(scopeColumn{
 			db:    database.Name(),
 			table: name,
@@ -542,6 +637,57 @@ func (b *Builder) buildTableFunc(inScope *scope, t *ast.TableFuncExpr) (outScope
 	}
 	outScope.node = newAlias.WithColumns(colset).WithId(tabId)
 	return
+}
+
+// canEvalTableFuncSubquery reports whether |sq| can be safely evaluated at plan-build time as a table function
+// argument. Correlated subqueries, subqueries inside stored procedures or triggers, and subqueries containing unbound
+// parameters are excluded so they do not observe stale state or fail with internal errors.
+func (b *Builder) canEvalTableFuncSubquery(inScope *scope, sq *plan.Subquery) bool {
+	if b.subqueryEval == nil || !sq.Correlated().Empty() {
+		return false
+	}
+
+	if inScope.proc != nil || (b.procCtx != nil && b.procCtx.DbName != "") ||
+		(b.triggerCtx != nil && (b.triggerCtx.Active || b.triggerCtx.Call || b.triggerCtx.LoadOnly)) ||
+		b.qFlags.IsSet(sql.QFlagCreateProcedure) || b.qFlags.IsSet(sql.QFlagCreateTrigger) {
+		return false
+	}
+
+	return !subqueryContainsUnboundParam(b.ctx, sq.Query)
+}
+
+func subqueryContainsUnboundParam(ctx *sql.Context, n sql.Node) bool {
+	var found bool
+	transform.InspectWithOpaque(ctx, n, func(ctx *sql.Context, node sql.Node) bool {
+		if found {
+			return false
+		}
+
+		exprer, ok := node.(sql.Expressioner)
+		if !ok {
+			return true
+		}
+
+		for _, expr := range exprer.Expressions() {
+			if transform.InspectExpr(ctx, expr, func(ctx *sql.Context, e sql.Expression) bool {
+				switch e := e.(type) {
+				case *expression.BindVar, *expression.ProcedureParam:
+					return true
+				case *plan.Subquery:
+					return subqueryContainsUnboundParam(ctx, e.Query)
+				default:
+					return false
+				}
+			}) {
+				found = true
+				return false
+			}
+		}
+
+		return true
+	})
+
+	return found
 }
 
 func (b *Builder) buildJSONTableCols(inScope *scope, jtSpec *ast.JSONTableSpec) []plan.JSONTableCol {
@@ -693,7 +839,7 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 
 	if view := b.resolveView(name, database, asOfLit, outScope); view != nil {
 		// TODO: Schema name
-		return resolvedViewScope(outScope, view, db, name)
+		return resolvedViewScope(b.ctx, outScope, view, db, name)
 	}
 
 	var tab sql.Table
@@ -729,7 +875,7 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 	}
 
 	// TODO: this is maybe too broad for this method, we don't need this for some statements
-	if tab.Schema().HasVirtualColumns() {
+	if !b.skipVirtualColumnScans && tab.Schema(b.ctx).HasVirtualColumns() {
 		tab = b.buildVirtualTableScan(db, tab)
 	}
 
@@ -742,7 +888,7 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 	tabId := outScope.addTable(strings.ToLower(tab.Name()))
 	var cols sql.ColSet
 
-	for _, c := range tab.Schema() {
+	for _, c := range tab.Schema(b.ctx) {
 		id := outScope.newColumn(scopeColumn{
 			db:          db,
 			table:       strings.ToLower(tab.Name()),
@@ -750,6 +896,7 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 			originalCol: c.Name,
 			typ:         c.Type,
 			nullable:    c.Nullable,
+			hidden:      c.Hidden,
 		})
 		cols.Add(sql.ColumnId(id))
 	}
@@ -758,7 +905,9 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 	outScope.node = rt
 
 	if dt, _ := rt.Table.(sql.DynamicColumnsTable); dt != nil {
-		// the columns table has to resolve all columns in every table
+		// the columns table has to resolve all columns in every table. It only displays their default and generated
+		// expressions, so the tables those expressions reference don't need their virtual columns resolved.
+		defer b.disableVirtualColumnScans()()
 		sch, err := dt.AllColumns(b.ctx)
 		if err != nil {
 			b.handleErr(err)
@@ -776,6 +925,7 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 				originalCol: c.Name,
 				typ:         c.Type,
 				nullable:    c.Nullable,
+				hidden:      c.Hidden,
 			}
 			if !strings.EqualFold(c.Source, startSource) {
 				startSource = c.Source
@@ -798,11 +948,10 @@ func (b *Builder) buildResolvedTable(inScope *scope, db, schema, name string, as
 	return outScope, true
 }
 
-func resolvedViewScope(outScope *scope, view sql.Node, db string, name string) (*scope, bool) {
+func resolvedViewScope(ctx *sql.Context, outScope *scope, view sql.Node, db string, name string) (*scope, bool) {
 	outScope.node = view
-	tabId := outScope.addTable(strings.ToLower(view.Schema()[0].Name))
+	tabId := outScope.addTable(name)
 	if tin, ok := view.(plan.TableIdNode); ok {
-		// TODO should *sql.View implement TableIdNode?
 		outScope.node = tin.WithId(tabId)
 	}
 	return outScope, true
@@ -821,13 +970,23 @@ func (b *Builder) resolveView(name string, database sql.Database, asOf interface
 			b.parserOpts = oldOpts
 		}()
 		if vdok {
+			id := viewID{db: database.Name(), name: name}
+			if ds, ok := database.(sql.DatabaseSchema); ok {
+				id.schema = ds.SchemaName()
+			}
+			if slices.Contains(b.ViewCtx().resolving, id) {
+				b.handleErr(sql.ErrViewRecursion.New(database.Name(), name))
+			}
 			outerAsOf := b.ViewCtx().AsOf
 			outerDb := b.ViewCtx().DbName
+			outerResolving := b.ViewCtx().resolving
 			b.ViewCtx().AsOf = asOf
 			b.ViewCtx().DbName = database.Name()
+			b.ViewCtx().resolving = append(outerResolving, id)
 			defer func() {
 				b.ViewCtx().AsOf = outerAsOf
 				b.ViewCtx().DbName = outerDb
+				b.ViewCtx().resolving = outerResolving
 			}()
 			b.parserOpts = sql.NewSqlModeFromString(viewDef.SqlMode).ParserOptions()
 			stmt, _, _, err := b.parser.ParseWithOptions(b.ctx, viewDef.CreateViewStatement, ';', false, b.parserOpts)
@@ -837,7 +996,14 @@ func (b *Builder) resolveView(name string, database sql.Database, asOf interface
 			// TODO: Once view definers are persisted, load the real definer client
 			restoreInvoker := b.mockDefiner(sql.PrivilegeType_CreateView)
 			defer restoreInvoker()
+			// The stored definition is a CREATE VIEW statement, and binding it marks the query as DDL. Reading a view
+			// is not DDL, so don't let that flag leak into the outer query, which would then implicitly commit the
+			// current transaction.
+			isDDL := b.qFlags.IsSet(sql.QFlagDDL)
 			viewScope, _, err := b.bindOnlyWithDatabase(database, stmt, viewDef.CreateViewStatement)
+			if !isDDL {
+				b.qFlags.Unset(sql.QFlagDDL)
+			}
 			if err != nil {
 				// TODO: Need to account for non-existing functions or
 				//  users without appropriate privilege to the referenced table/column/function.
@@ -866,7 +1032,7 @@ func (b *Builder) resolveView(name string, database sql.Database, asOf interface
 	if view == nil {
 		view, _ = b.ctx.GetViewRegistry().View(database.Name(), name)
 		if view != nil {
-			def, _, _ := transform.NodeWithOpaque(view.Definition(), func(n sql.Node) (sql.Node, transform.TreeIdentity, error) {
+			def, _, _ := transform.NodeWithOpaque(b.ctx, view.Definition(), func(ctx *sql.Context, n sql.Node) (sql.Node, transform.TreeIdentity, error) {
 				// TODO this is a hack because the test registry setup is busted, these should always be resolved
 				if urt, ok := n.(*plan.UnresolvedTable); ok {
 					return b.resolveTable(urt.Name(), urt.Database().Name(), urt.AsOf()), transform.NewTree, nil
@@ -882,7 +1048,7 @@ func (b *Builder) resolveView(name string, database sql.Database, asOf interface
 	}
 
 	query := view.Definition().Children()[0]
-	n, err := view.Definition().WithChildren(query)
+	n, err := view.Definition().WithChildren(b.ctx, query)
 	if err != nil {
 		b.handleErr(err)
 	}

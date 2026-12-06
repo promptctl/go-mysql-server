@@ -16,6 +16,7 @@ package queries
 
 import (
 	"math"
+	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
@@ -114,7 +115,7 @@ var ReplaceQueries = []WriteQueryTest{
 			999, -128, -32768, -2147483648, -9223372036854775808,
 			0, 0, 0, 0,
 			1.401298464324817070923729583289916131280e-45, 4.940656458412465441765687928682213723651e-324,
-			'0000-00-00 00:00:00', '0000-00-00',
+			'1970-01-01 00:00:01', '0000-01-01',
 			'', false, '""', '', '', ''
 			);`,
 		ExpectedWriteResult: []sql.Row{{types.NewOkResult(1)}},
@@ -123,7 +124,8 @@ var ReplaceQueries = []WriteQueryTest{
 			int64(999), int8(-math.MaxInt8 - 1), int16(-math.MaxInt16 - 1), int32(-math.MaxInt32 - 1), int64(-math.MaxInt64 - 1),
 			uint8(0), uint16(0), uint32(0), uint64(0),
 			float32(math.SmallestNonzeroFloat32), float64(math.SmallestNonzeroFloat64),
-			types.Timestamp.Zero(), types.Date.Zero(),
+			time.Date(1970, 1, 1, 0, 0, 1, 0, time.UTC),
+			time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC),
 			"", sql.False, types.MustJSON(`""`), []byte(""), "", "",
 		}},
 	},
@@ -133,7 +135,7 @@ var ReplaceQueries = []WriteQueryTest{
 			id = 999, i8 = -128, i16 = -32768, i32 = -2147483648, i64 = -9223372036854775808,
 			u8 = 0, u16 = 0, u32 = 0, u64 = 0,
 			f32 = 1.401298464324817070923729583289916131280e-45, f64 = 4.940656458412465441765687928682213723651e-324,
-			ti = '0000-00-00 00:00:00', da = '0000-00-00',
+			ti = '1970-01-01 00:00:01', da = '0000-01-01',
 			te = '', bo = false, js = '""', bl = '', e1 = '', s1 = ''
 			;`,
 		ExpectedWriteResult: []sql.Row{{types.NewOkResult(1)}},
@@ -142,7 +144,8 @@ var ReplaceQueries = []WriteQueryTest{
 			int64(999), int8(-math.MaxInt8 - 1), int16(-math.MaxInt16 - 1), int32(-math.MaxInt32 - 1), int64(-math.MaxInt64 - 1),
 			uint8(0), uint16(0), uint32(0), uint64(0),
 			float32(math.SmallestNonzeroFloat32), float64(math.SmallestNonzeroFloat64),
-			types.Timestamp.Zero(), types.Date.Zero(),
+			time.Date(1970, 1, 1, 0, 0, 1, 0, time.UTC),
+			time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC),
 			"", sql.False, types.MustJSON(`""`), []byte(""), "", "",
 		}},
 	},
@@ -206,5 +209,61 @@ var ReplaceErrorTests = []GenericErrorQueryTest{
 	{
 		Name:  "null given to non-nullable set",
 		Query: "INSERT INTO mytable SET i = null, s = 'y';",
+	},
+}
+
+// ReplaceErrorScriptTests covers REPLACE statements that return errors.
+var ReplaceErrorScriptTests = []ScriptTest{
+	{
+		// https://github.com/dolthub/go-mysql-server/pull/4114
+		// https://github.com/dolthub/dolt/issues/2173
+		Name:    "data too long on replace",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"CREATE TABLE s (id INT PRIMARY KEY, v VARCHAR(2), c CHAR(2), b BINARY(2), vb VARBINARY(2), tt TINYTEXT, tb TINYBLOB)",
+			"INSERT INTO s VALUES (1, 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'), (2, 'ok', 'ok', 'ok', 'ok', 'ok', 'ok')",
+		},
+		Assertions: []ScriptTestAssertion{
+			{
+				Query:          "REPLACE INTO s (id, v) VALUES (1, 'long')",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'v' at row 1",
+			},
+			{
+				Query:          "REPLACE INTO s (id, v) VALUES (1, 'ok'), (2, 'long')",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'v' at row 2",
+			},
+			{
+				Query:          "REPLACE INTO s (id, v) VALUES (1, 'é日a')",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'v' at row 1",
+			},
+			{
+				Query:          "REPLACE INTO s (id, c) VALUES (1, 'long')",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'c' at row 1",
+			},
+			{
+				Query:          "REPLACE INTO s (id, b) VALUES (1, 'long')",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'b' at row 1",
+			},
+			{
+				Query:          "REPLACE INTO s (id, vb) VALUES (1, 'long')",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'vb' at row 1",
+			},
+			{
+				Query:          "REPLACE INTO s (id, tt) VALUES (1, REPEAT('a', 256))",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'tt' at row 1",
+			},
+			{
+				Query:          "REPLACE INTO s (id, tb) VALUES (1, REPEAT('a', 256))",
+				ExpectedErr:    sql.ErrDataTooLongForColumn,
+				ExpectedErrStr: "Data too long for column 'tb' at row 1",
+			},
+		},
 	},
 }

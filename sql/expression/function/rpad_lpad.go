@@ -1,4 +1,4 @@
-// Copyright 2020-2021 Dolthub, Inc.
+// Copyright 2020-2026 Dolthub, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,204 +16,218 @@ package function
 
 import (
 	"fmt"
-	"reflect"
 	"strings"
-
-	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
-var ErrDivisionByZero = errors.NewKind("division by zero")
-
-type padType rune
-
 const (
-	lPadType padType = 'l'
-	rPadType padType = 'r'
+	// leftPadName is the SQL function name for LPAD.
+	leftPadName = "lpad"
+	// rightPadName is the SQL function name for RPAD.
+	rightPadName = "rpad"
 )
 
-func NewLeftPad(e ...sql.Expression) (sql.Expression, error) {
-	return NewPad(lPadType, e...)
+// LeftPad represents the LPAD function, which returns a string
+// left-padded with a pad string to a specified character length.
+type LeftPad struct {
+	pad
 }
 
-func NewRightPad(e ...sql.Expression) (sql.Expression, error) {
-	return NewPad(rPadType, e...)
-}
+var _ sql.FunctionExpression = (*LeftPad)(nil)
+var _ sql.CollationCoercible = (*LeftPad)(nil)
 
-// NewPad creates a new Pad expression.
-func NewPad(pType padType, args ...sql.Expression) (sql.Expression, error) {
-	argLen := len(args)
-	if argLen != 3 {
-		return nil, sql.ErrInvalidArgumentNumber.New(string(pType)+"pad", "3", argLen)
+// NewLeftPad creates a new LeftPad expression with the
+// given arguments.
+func NewLeftPad(ctx *sql.Context, args ...sql.Expression) (sql.Expression, error) {
+	if len(args) != 3 {
+		return nil, sql.ErrInvalidArgumentNumber.New("lpad", "3", len(args))
 	}
-
-	return &Pad{args[0], args[1], args[2], pType}, nil
+	return &LeftPad{pad: pad{str: args[0], length: args[1], padStr: args[2]}}, nil
 }
 
-// Pad is a function that pads a string with another string.
-type Pad struct {
-	str     sql.Expression
-	length  sql.Expression
-	padStr  sql.Expression
-	padType padType
+// FunctionName implements [sql.FunctionExpression].
+func (l *LeftPad) FunctionName() string {
+	return leftPadName
 }
 
-var _ sql.FunctionExpression = (*Pad)(nil)
-var _ sql.CollationCoercible = (*Pad)(nil)
+// Description implements [sql.FunctionExpression].
+func (l *LeftPad) Description() string {
+	return "returns the string str, left-padded with the string padstr to a length of len characters."
+}
 
-// FunctionName implements sql.FunctionExpression
-func (p *Pad) FunctionName() string {
-	if p.padType == lPadType {
-		return "lpad"
-	} else if p.padType == rPadType {
-		return "rpad"
-	} else {
-		panic("unknown name for pad type")
+func (l *LeftPad) String() string {
+	return fmt.Sprintf("lpad(%s, %s, %s)", l.str, l.length, l.padStr)
+}
+
+// WithChildren implements [sql.Expression].
+func (l *LeftPad) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	return NewLeftPad(ctx, children...)
+}
+
+// Eval implements [sql.Expression].
+func (l *LeftPad) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
+	return l.eval(ctx, row, l.FunctionName())
+}
+
+// RightPad represents the RPAD function, which returns a string
+// right-padded with a pad string to a specified character length.
+type RightPad struct {
+	pad
+}
+
+var _ sql.FunctionExpression = (*RightPad)(nil)
+var _ sql.CollationCoercible = (*RightPad)(nil)
+
+// NewRightPad creates a new RightPad expression with the
+// given arguments.
+func NewRightPad(ctx *sql.Context, args ...sql.Expression) (sql.Expression, error) {
+	if len(args) != 3 {
+		return nil, sql.ErrInvalidArgumentNumber.New("rpad", "3", len(args))
 	}
+	return &RightPad{pad: pad{str: args[0], length: args[1], padStr: args[2]}}, nil
 }
 
-// Description implements sql.FunctionExpression
-func (p *Pad) Description() string {
-	if p.padType == lPadType {
-		return "returns the string str, left-padded with the string padstr to a length of len characters."
-	} else if p.padType == rPadType {
-		return "returns the string str, right-padded with the string padstr to a length of len characters."
-	} else {
-		panic("unknown description for pad type")
-	}
+// FunctionName implements [sql.FunctionExpression].
+func (r *RightPad) FunctionName() string {
+	return rightPadName
 }
 
-// Children implements the Expression interface.
-func (p *Pad) Children() []sql.Expression {
+// Description implements [sql.FunctionExpression].
+func (r *RightPad) Description() string {
+	return "returns the string str, right-padded with the string padstr to a length of len characters."
+}
+
+func (r *RightPad) String() string {
+	return fmt.Sprintf("rpad(%s, %s, %s)", r.str, r.length, r.padStr)
+}
+
+// WithChildren implements [sql.Expression].
+func (r *RightPad) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	return NewRightPad(ctx, children...)
+}
+
+// Eval implements [sql.Expression].
+func (r *RightPad) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
+	return r.eval(ctx, row, r.FunctionName())
+}
+
+// pad is the base expression for LPAD and RPAD string padding
+// functions.
+type pad struct {
+	str    sql.Expression
+	length sql.Expression
+	padStr sql.Expression
+}
+
+// Children implements [sql.Expression].
+func (p *pad) Children() []sql.Expression {
 	return []sql.Expression{p.str, p.length, p.padStr}
 }
 
-// Resolved implements the Expression interface.
-func (p *Pad) Resolved() bool {
-	return p.str.Resolved() && p.length.Resolved() && (p.padStr.Resolved())
+// Resolved implements [sql.Expression].
+func (p *pad) Resolved() bool {
+	return p.str.Resolved() && p.length.Resolved() && p.padStr.Resolved()
 }
 
-// IsNullable implements the Expression interface.
-func (p *Pad) IsNullable() bool {
-	return p.str.IsNullable() || p.length.IsNullable() || p.padStr.IsNullable()
+// IsNullable implements [sql.Expression].
+func (p *pad) IsNullable(ctx *sql.Context) bool {
+	return p.str.IsNullable(ctx) || p.length.IsNullable(ctx) || p.padStr.IsNullable(ctx)
 }
 
-// Type implements the Expression interface.
-func (p *Pad) Type() sql.Type { return types.LongText }
-
-// CollationCoercibility implements the interface sql.CollationCoercible.
-func (p *Pad) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
-	leftCollation, leftCoercibility := sql.GetCoercibility(ctx, p.str)
-	rightCollation, rightCoercibility := sql.GetCoercibility(ctx, p.padStr)
-	return sql.ResolveCoercibility(leftCollation, leftCoercibility, rightCollation, rightCoercibility)
+// Type implements [sql.Expression].
+func (p *pad) Type(ctx *sql.Context) sql.Type {
+	return types.LongTextForType(p.str.Type(ctx))
 }
 
-func (p *Pad) String() string {
-	if p.padType == lPadType {
-		return fmt.Sprintf("lpad(%s, %s, %s)", p.str, p.length, p.padStr)
-	}
-	return fmt.Sprintf("rpad(%s, %s, %s)", p.str, p.length, p.padStr)
+// CollationCoercibility implements [sql.CollationCoercible]. It
+// returns the collation and coercibility of the string expression,
+// deriving them solely from the first argument.
+func (p *pad) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
+	return sql.ResolveCoercibilityExpressions(ctx, p.str)
 }
 
-// WithChildren implements the Expression interface.
-func (p *Pad) WithChildren(children ...sql.Expression) (sql.Expression, error) {
-	return NewPad(p.padType, children...)
-}
+// eval pads |p.str| using |funcName| to |p.length| characters with
+// |p.padStr|.
+func (p *pad) eval(ctx *sql.Context, row sql.Row, funcName string) (interface{}, error) {
+	collation, _ := p.CollationCoercibility(ctx)
 
-// Eval implements the Expression interface.
-func (p *Pad) Eval(
-	ctx *sql.Context,
-	row sql.Row,
-) (interface{}, error) {
-	str, err := p.str.Eval(ctx, row)
-	if err != nil {
+	s, ok, err := evalString(ctx, p.str, row, collation)
+	if err != nil || !ok {
 		return nil, err
 	}
 
-	if str == nil {
-		return nil, nil
-	}
-
-	str, _, err = types.LongText.Convert(ctx, str)
-	if err != nil {
-		return nil, sql.ErrInvalidType.New(reflect.TypeOf(str))
-	}
-
-	length, err := p.length.Eval(ctx, row)
-	if err != nil {
+	count, ok, err := evalInt64(ctx, p.length, row)
+	if err != nil || !ok || count < 0 {
 		return nil, err
 	}
-
-	if length == nil {
-		return nil, nil
-	}
-
-	length, _, err = types.Int64.Convert(ctx, length)
-	if err != nil {
-		return nil, err
-	}
-
-	padStr, err := p.padStr.Eval(ctx, row)
-	if err != nil {
-		return nil, err
-	}
-
-	if padStr == nil {
-		return nil, nil
-	}
-
-	padStr, _, err = types.LongText.Convert(ctx, padStr)
-	if err != nil {
-		return nil, err
-	}
-
-	{
-		str, _, err := sql.Unwrap[string](ctx, str)
-		if err != nil {
-			return nil, err
-		}
-
-		padStr, _, err := sql.Unwrap[string](ctx, padStr)
-		if err != nil {
-			return nil, err
-		}
-
-		return padString(str, length.(int64), padStr, p.padType)
-	}
-}
-
-func padString(str string, length int64, padStr string, padType padType) (string, error) {
-	if length <= 0 {
-		return "", nil
-	}
-	if int64(len(str)) >= length {
-		return str[:length], nil
-	}
-	if len(padStr) == 0 {
+	if count == 0 {
 		return "", nil
 	}
 
-	padLen := int(length - int64(len(str)))
-	quo, rem, err := divmod(int64(padLen), int64(len(padStr)))
-	if err != nil {
-		return "", err
+	ps, ok, err := evalString(ctx, p.padStr, row, collation)
+	if err != nil || !ok {
+		return nil, err
 	}
 
-	if padType == lPadType {
-		result := strings.Repeat(padStr, int(quo)) + padStr[:rem] + str
-		return result[:length], nil
-	}
-	result := str + strings.Repeat(padStr, int(quo)) + padStr[:rem]
-	return result[(int64(len(result)) - length):], nil
+	return padString(ctx, funcName, s, count, ps, collation)
 }
 
-func divmod(a, b int64) (quotient, remainder int64, err error) {
-	if b == 0 {
-		return 0, 0, ErrDivisionByZero.New()
+// padString pads |str| using |funcName| with |padStr| to |targetLen|
+// characters.
+func padString(ctx *sql.Context, funcName, str string, targetLen int64, padStr string, collation sql.CollationID) (interface{}, error) {
+	if targetLen <= 0 {
+		return "", nil
 	}
-	quotient = a / b
-	remainder = a % b
-	return
+	handler := sql.NewCharSetHandler(collation)
+	resCharLen, err := handler.NumChars(str)
+	if err != nil {
+		return nil, err
+	}
+	if int64(resCharLen) >= targetLen {
+		pos, err := handler.CharPos(str, int(targetLen))
+		if err != nil {
+			return nil, err
+		}
+		return str[:pos], nil
+	}
+
+	padCharLen, err := handler.NumChars(padStr)
+	if err != nil {
+		return nil, err
+	}
+	if padCharLen == 0 {
+		return "", nil
+	}
+
+	padCharsNeeded := targetLen - int64(resCharLen)
+	fullPads := padCharsNeeded / int64(padCharLen)
+	trailingPadChars := padCharsNeeded % int64(padCharLen)
+	trailingPadBytes := 0
+	if trailingPadChars > 0 {
+		trailingPadBytes, err = handler.CharPos(padStr, int(trailingPadChars))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if exceeded, err := sql.WarnIfMaxPacketSizeExceeded(ctx, funcName, int64(len(str)+trailingPadBytes), fullPads, int64(len(padStr))); err != nil || exceeded {
+		return nil, err
+	}
+
+	var b strings.Builder
+	if funcName == rightPadName {
+		b.WriteString(str)
+	}
+	for i := int64(0); i < fullPads; i++ {
+		b.WriteString(padStr)
+	}
+	if trailingPadBytes > 0 {
+		b.WriteString(padStr[:trailingPadBytes])
+	}
+	if funcName == leftPadName {
+		b.WriteString(str)
+	}
+	return b.String(), nil
 }
