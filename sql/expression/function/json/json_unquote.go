@@ -16,7 +16,6 @@ package json
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/dolthub/go-mysql-server/internal/strings"
 	"github.com/dolthub/go-mysql-server/sql"
@@ -35,7 +34,7 @@ var _ sql.FunctionExpression = (*JSONUnquote)(nil)
 var _ sql.CollationCoercible = (*JSONUnquote)(nil)
 
 // NewJSONUnquote creates a new JSONUnquote UDF.
-func NewJSONUnquote(json sql.Expression) sql.Expression {
+func NewJSONUnquote(ctx *sql.Context, json sql.Expression) sql.Expression {
 	return &JSONUnquote{expression.UnaryExpressionStub{Child: json}}
 }
 
@@ -59,7 +58,7 @@ func (js *JSONUnquote) String() string {
 }
 
 // Type implements the Expression interface.
-func (*JSONUnquote) Type() sql.Type {
+func (*JSONUnquote) Type(ctx *sql.Context) sql.Type {
 	return types.LongText
 }
 
@@ -69,16 +68,16 @@ func (*JSONUnquote) CollationCoercibility(ctx *sql.Context) (collation sql.Colla
 }
 
 // WithChildren implements the Expression interface.
-func (js *JSONUnquote) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (js *JSONUnquote) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(js, len(children), 1)
 	}
-	return NewJSONUnquote(children[0]), nil
+	return NewJSONUnquote(ctx, children[0]), nil
 }
 
 // Eval implements the Expression interface.
 func (js *JSONUnquote) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
-	typ := js.Child.Type()
+	typ := js.Child.Type(ctx)
 	if typ != types.Null && !types.IsText(typ) && !types.IsJSON(typ) {
 		return nil, sql.ErrInvalidType.New(typ)
 	}
@@ -88,16 +87,9 @@ func (js *JSONUnquote) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) 
 		return json, err
 	}
 
-	ex, _, err := types.LongText.Convert(ctx, json)
+	str, _, err := types.ConvertToString(ctx, json, types.LongText, nil)
 	if err != nil {
 		return nil, err
-	}
-	if ex == nil {
-		return nil, nil
-	}
-	str, ok := ex.(string)
-	if !ok {
-		return nil, sql.ErrInvalidType.New(reflect.TypeOf(ex).String())
 	}
 
 	return strings.Unquote(str)

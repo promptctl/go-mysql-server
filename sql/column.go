@@ -20,6 +20,32 @@ import (
 	"strings"
 )
 
+// HiddenSystemColumnPrefix is a reserved prefix for hidden columns created
+// by the engine that are used for generating functional expressions for
+// indexes. Users are restricted from creating or renaming columns with this
+// prefix.
+const HiddenSystemColumnPrefix = "!hidden!"
+
+// IsHiddenSystemColumn returns true if |name| has the "!hidden!" prefix,
+// indicating it is a system hidden column.
+func IsHiddenSystemColumn(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), HiddenSystemColumnPrefix)
+}
+
+// HiddenSystemColumnName returns the name used for the hidden, system-generated column that backs
+// the functional expression at the 0-based |position| within the index named |indexName|. MySQL
+// uses the pattern !hidden!<index_name>!<position_in_index>!<subcomponent> for these names;
+// subcomponent is intended for the subcomponent in the generated field, but in practice is always 0.
+func HiddenSystemColumnName(indexName string, position int) string {
+	return fmt.Sprintf("%s%s!%d!0", HiddenSystemColumnPrefix, strings.ToLower(indexName), position)
+}
+
+// IsHiddenSystemColumnForIndex returns true if |colName| is a hidden system column created to back
+// a functional expression in the index named |indexName| (see HiddenSystemColumnName).
+func IsHiddenSystemColumnForIndex(colName, indexName string) bool {
+	return strings.HasPrefix(strings.ToLower(colName), HiddenSystemColumnPrefix+strings.ToLower(indexName)+"!")
+}
+
 // Column is the definition of a table column.
 // As SQL:2016 puts it:
 //
@@ -32,7 +58,7 @@ type Column struct {
 	Default *ColumnDefaultValue
 	// Generated is non-nil if the column is defined with a generated value. Mutually exclusive with Default
 	Generated *ColumnDefaultValue
-	// OnUpdate contains the on update value of the column or nil if it was not explicitly defined.
+	// OnUpdate specifies automatic timestamp update behavior via [*ColumnDefaultValue].
 	OnUpdate *ColumnDefaultValue
 	// Name is the name of the column.
 	Name string
@@ -42,8 +68,6 @@ type Column struct {
 	DatabaseSource string
 	// Comment contains the string comment for this column.
 	Comment string
-	// Extra contains any additional information to put in the `extra` column under `information_schema.columns`.
-	Extra string
 	// PrimaryKey is true if the column is part of the primary key for its table.
 	PrimaryKey bool
 	// Nullable is true if the column can contain NULL values, or false
@@ -55,6 +79,17 @@ type Column struct {
 	Virtual bool
 	// AutoIncrement is true if the column auto-increments.
 	AutoIncrement bool
+	// Hidden is true if this column is a user-defined hidden column (e.g. using the  HIDDEN
+	// attribute in the column definition). Hidden columns are not automatically returned
+	// when selecting all columns from a table, but they can be explicitly selected.
+	Hidden bool
+	// HiddenSystem is true if this column is an internal-only system column in a user table.
+	// These columns are not visible in the table schema and do not appear in information_schema
+	// metadata. They are not returned when selecting all columns from a table and unlike HIDDEN
+	// columns, they cannot be explicitly selected either. These columns are used for internal
+	// system information managed by the engine, such as a virtual column for a functional
+	// expression used in an index on the table.
+	HiddenSystem bool
 }
 
 // Check ensures the value is correct for this column.
@@ -64,6 +99,9 @@ func (c *Column) Check(ctx *Context, v interface{}) bool {
 	}
 
 	_, _, err := c.Type.Convert(ctx, v)
+	if ErrTruncatedIncorrect.Is(err) {
+		err = nil
+	}
 	return err == nil
 }
 
@@ -75,17 +113,17 @@ func (c *Column) Equals(c2 *Column) bool {
 			strings.EqualFold(c.DatabaseSource, c2.DatabaseSource) &&
 			c.Nullable == c2.Nullable &&
 			reflect.DeepEqual(c.Default, c2.Default) &&
-			reflect.DeepEqual(c.Type, c2.Type)
+			c.Type.Equals(c2.Type)
 	}
 	return c.Name == c2.Name &&
 		strings.EqualFold(c.Source, c2.Source) &&
 		strings.EqualFold(c.DatabaseSource, c2.DatabaseSource) &&
 		c.Nullable == c2.Nullable &&
 		reflect.DeepEqual(c.Default, c2.Default) &&
-		reflect.DeepEqual(c.Type, c2.Type)
+		c.Type.Equals(c2.Type)
 }
 
-func (c *Column) DebugString() string {
+func (c *Column) DebugString(ctx *Context) string {
 	sb := strings.Builder{}
 	sb.WriteString("Name: ")
 	sb.WriteString(c.Name)
@@ -106,32 +144,72 @@ func (c *Column) DebugString() string {
 	sb.WriteString(c.Comment)
 	sb.WriteString(", ")
 	sb.WriteString("Default: ")
-	sb.WriteString(DebugString(c.Default))
+	sb.WriteString(DebugString(ctx, c.Default))
 	sb.WriteString("Generated: ")
-	sb.WriteString(DebugString(c.Generated))
+	sb.WriteString(DebugString(ctx, c.Generated))
 	sb.WriteString(", ")
 	sb.WriteString("AutoIncrement: ")
 	sb.WriteString(fmt.Sprintf("%v", c.AutoIncrement))
 	sb.WriteString(", ")
 	sb.WriteString("Extra: ")
-	sb.WriteString(c.Extra)
+	sb.WriteString(FormatColumnExtra(c))
 
 	return sb.String()
 }
 
 func (c Column) Copy() *Column {
-	// Create a copy of the default and generated column, rather than referencing the same pointer
-	if c.Default != nil {
-		c.Default = &(*c.Default)
-	}
-	if c.Generated != nil {
-		c.Generated = &(*c.Generated)
-	}
+	// Create a copy of the default, generated, and on update column, rather than referencing the same pointer
+	c.Default = c.Default.Copy()
+	c.Generated = c.Generated.Copy()
+	c.OnUpdate = c.OnUpdate.Copy()
 	return &c
+}
+
+// WithName returns a copy of the column renamed to |name|, keeping its default,
+// generated, and on-update expressions in sync.
+func (c *Column) WithName(name string) *Column {
+	if c == nil {
+		return nil
+	}
+	copied := c.Copy()
+	copied.Name = name
+	for _, cdv := range []*ColumnDefaultValue{copied.Default, copied.Generated, copied.OnUpdate} {
+		if cdv != nil {
+			cdv.ColName = name
+		}
+	}
+	return copied
 }
 
 func (c *Column) String() string {
 	return c.Source + "." + c.Name
+}
+
+// FormatColumnExtra returns the formatted EXTRA string for the given Column.
+func FormatColumnExtra(c *Column) string {
+	if c == nil {
+		return ""
+	}
+	// EXTRA formats auto_increment and on update in lowercase, unlike
+	// SHOW CREATE TABLE:
+	// https://dev.mysql.com/doc/refman/8.4/en/show-columns.html
+	var parts []string
+	if c.AutoIncrement {
+		parts = append(parts, "auto_increment")
+	}
+	if c.Generated != nil {
+		if c.Virtual {
+			parts = append(parts, "VIRTUAL GENERATED")
+		} else {
+			parts = append(parts, "STORED GENERATED")
+		}
+	} else if c.Default != nil && !c.Default.Literal {
+		parts = append(parts, "DEFAULT_GENERATED")
+	}
+	if c.OnUpdate != nil {
+		parts = append(parts, "on update "+c.OnUpdate.String())
+	}
+	return strings.Join(parts, " ")
 }
 
 // TableId is the unique identifier of a table or table alias in a multi-db environment.

@@ -22,17 +22,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/vitess/go/sqltypes"
 	querypb "github.com/dolthub/vitess/go/vt/proto/query"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
-	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/src-d/go-errors.v1"
 
 	sqle "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
-	"github.com/dolthub/go-mysql-server/enginetest/scriptgen/setup"
+	"github.com/dolthub/go-mysql-server/enginetest/setup"
 	"github.com/dolthub/go-mysql-server/memory"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
@@ -40,6 +40,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/planbuilder"
 	"github.com/dolthub/go-mysql-server/sql/transform"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/go-mysql-server/testutils"
 )
 
 // RunQueryWithContext runs the query given and asserts that it doesn't result in an error.
@@ -56,24 +57,46 @@ func RunQueryWithContext(t *testing.T, e QueryEngine, harness Harness, ctx *sql.
 	validateEngine(t, ctx, harness, e)
 }
 
-// TestScript runs the test script given, making any assertions given
-func TestScript(t *testing.T, harness Harness, script queries.ScriptTest) {
-	e := mustNewEngine(t, harness)
+// TestScript runs |script| using |harness| and verifies its assertions.
+//
+// Optional |checks| inspect the plan after each configured analyzer rule
+// succeeds, catching invalid plans before later rules transform them.
+// Omitting |checks| avoids the cost of inspecting intermediate plans.
+func TestScript(
+	t *testing.T,
+	harness Harness,
+	script queries.ScriptTest,
+	checks ...func(*sql.Context, sql.Node) error,
+) {
+	e := MustNewEngine(t, harness)
 	defer e.Close()
+	addRuleChecks(e, checks...)
 	TestScriptWithEngine(t, e, harness, script)
 }
 
+// ServerBackedEngine is implemented by QueryEngine types that run queries
+// through a real server (i.e. over the wire protocol). Plan-inspection checks
+// like evalIndexTest and evalJoinTypeTest are skipped for these engines.
+type ServerBackedEngine interface {
+	IsServerBacked() bool
+}
+
 func IsServerEngine(e QueryEngine) bool {
-	_, ok := e.(*ServerQueryEngine)
-	return ok
+	if _, ok := e.(*ServerQueryEngine); ok {
+		return true
+	}
+	if sb, ok := e.(ServerBackedEngine); ok {
+		return sb.IsServerBacked()
+	}
+	return false
 }
 
 // CreateNewConnectionForServerEngine creates a new connection in the server engine.
 // If there was an existing one, it gets closed before the new gets created.
 // This function should be called when needing to use new session for the server.
 func CreateNewConnectionForServerEngine(ctx *sql.Context, e QueryEngine) error {
-	if IsServerEngine(e) {
-		return e.(*ServerQueryEngine).NewConnection(ctx)
+	if sre, ok := e.(*ServerQueryEngine); ok {
+		return sre.NewConnection(ctx)
 	}
 	return nil
 }
@@ -125,11 +148,13 @@ func TestScriptWithEngine(t *testing.T, e QueryEngine, harness Harness, script q
 					t.Skip()
 				}
 
-				if assertion.ExpectedErr != nil {
-					AssertErr(t, e, harness, assertion.Query, assertion.Bindings, assertion.ExpectedErr)
-				} else if assertion.ExpectedErrStr != "" {
-					AssertErrWithCtx(t, e, harness, ctx, assertion.Query, assertion.Bindings, nil, assertion.ExpectedErrStr)
-				} else if assertion.ExpectedWarning != 0 {
+				if assertion.ExpectedErr != nil || assertion.ExpectedErrStr != "" {
+					if assertion.ExpectedErrStr == "" {
+						AssertErr(t, e, harness, assertion.Query, assertion.Bindings, assertion.ExpectedErr)
+					} else {
+						AssertErrWithCtx(t, e, harness, ctx, assertion.Query, assertion.Bindings, assertion.ExpectedErr, assertion.ExpectedErrStr)
+					}
+				} else if !assertion.SkipWarnings && assertion.ExpectedWarning != 0 {
 					if IsServerEngine(e) && assertion.SkipResultCheckOnServerEngine {
 						t.Skip()
 					}
@@ -155,18 +180,24 @@ func TestScriptWithEngine(t *testing.T, e QueryEngine, harness Harness, script q
 					TestQueryWithContext(t, ctx, e, harness, assertion.Query, expected, assertion.ExpectedColumns, assertion.Bindings, nil)
 				}
 
-				if assertion.ExpectedIndexes != nil && !IsServerEngine(e) {
-					evalIndexTest(t, harness, e, assertion.Query, assertion.ExpectedIndexes, assertion.Skip)
+				// Plan inspection is not supported for server engines. These checks are still registered as
+				// (skipped) subtests so that the set of test names does not depend on the engine.
+				if assertion.ExpectedIndexes != nil {
+					evalIndexTest(t, harness, e, assertion.Query, assertion.ExpectedIndexes, assertion.Skip || IsServerEngine(e))
 				}
-				if assertion.JoinTypes != nil && !IsServerEngine(e) {
-					evalJoinTypeTest(t, harness, e, assertion.Query, assertion.JoinTypes, assertion.Skip)
+				if assertion.JoinTypes != nil {
+					evalJoinTypeTest(t, harness, e, assertion.Query, assertion.JoinTypes, assertion.Skip || IsServerEngine(e))
 				}
 
-				if assertion.ExpectedPlan != "" && !IsServerEngine(e) {
+				if assertion.ExpectedPlan != "" {
 					options := sql.DescribeOptions{
 						Debug: true,
 					}
-					TestQueryPlanWithName(t, options.String(), harness, e, assertion.Query, assertion.ExpectedPlan, options)
+					if IsServerEngine(e) {
+						skipSubtest(t, options.String(), "plan inspection is not supported for server engines")
+					} else {
+						TestQueryPlanWithName(t, options.String(), harness, e, assertion.Query, assertion.ExpectedPlan, options)
+					}
 				}
 			})
 		}
@@ -181,6 +212,15 @@ func skipScript(harness Harness, script queries.ScriptTest, prepared bool) bool 
 	return script.Skip || !supportedDialect(harness, script.Dialect) || (prepared && script.SkipPrepared)
 }
 
+// skipSubtest registers a subtest named |name| which is immediately skipped with |args| as the reason. Use this instead
+// of `continue` or an early return when a test case will not run, so that it still shows up in test output under the
+// same name it would have if it had run.
+func skipSubtest(t *testing.T, name string, args ...any) {
+	t.Run(name, func(t *testing.T) {
+		t.Skip(args...)
+	})
+}
+
 func skipAssertion(harness Harness, assertion queries.ScriptTestAssertion) bool {
 	if sh, ok := harness.(SkippingHarness); ok && sh.SkipQueryTest(assertion.Query) {
 		return true
@@ -189,12 +229,20 @@ func skipAssertion(harness Harness, assertion queries.ScriptTestAssertion) bool 
 	return assertion.Skip || !supportedDialect(harness, assertion.Dialect)
 }
 
-// TestScriptPrepared substitutes literals for bindvars, runs the test script given,
-// and makes any assertions given
-func TestScriptPrepared(t *testing.T, harness Harness, script queries.ScriptTest) bool {
+// TestScriptPrepared runs |script| with bind variables and verifies assertions.
+// It returns whether the subtest for |script| completed without failure.
+//
+// Optional |checks| behave as documented by [TestScript].
+func TestScriptPrepared(
+	t *testing.T,
+	harness Harness,
+	script queries.ScriptTest,
+	checks ...func(*sql.Context, sql.Node) error,
+) bool {
 	return t.Run(script.Name, func(t *testing.T) {
-		e := mustNewEngine(t, harness)
+		e := MustNewEngine(t, harness)
 		defer e.Close()
+		addRuleChecks(e, checks...)
 		TestScriptWithEnginePrepared(t, e, harness, script)
 	})
 }
@@ -245,10 +293,12 @@ func TestScriptWithEnginePrepared(t *testing.T, e QueryEngine, harness Harness, 
 					"but harness doesn't implement TransactionHarness")
 				ctx = th.NewSession()
 			}
-			if assertion.ExpectedErr != nil {
-				AssertErrPreparedWithCtx(t, e, harness, ctx, assertion.Query, assertion.ExpectedErr)
-			} else if assertion.ExpectedErrStr != "" {
-				AssertErrPreparedWithCtx(t, e, harness, ctx, assertion.Query, nil, assertion.ExpectedErrStr)
+			if assertion.ExpectedErr != nil || assertion.ExpectedErrStr != "" {
+				if assertion.ExpectedErrStr == "" {
+					AssertErrPreparedWithCtx(t, e, harness, ctx, assertion.Query, assertion.ExpectedErr)
+				} else {
+					AssertErrPreparedWithCtx(t, e, harness, ctx, assertion.Query, assertion.ExpectedErr, assertion.ExpectedErrStr)
+				}
 			} else if assertion.ExpectedWarning != 0 {
 				AssertWarningAndTestQuery(t, e, nil, harness, assertion.Query,
 					assertion.Expected, nil, assertion.ExpectedWarning, assertion.ExpectedWarningsCount,
@@ -273,7 +323,7 @@ func TestTransactionScript(t *testing.T, harness Harness, script queries.Transac
 	// todo(max): these use dolt_commit, need harness reset to reset back to original commit
 	return t.Run(script.Name, func(t *testing.T) {
 		harness.Setup(setup.MydbData)
-		e := mustNewEngine(t, harness)
+		e := MustNewEngine(t, harness)
 		defer e.Close()
 		TestTransactionScriptWithEngine(t, e, harness, script, false)
 	})
@@ -283,7 +333,7 @@ func TestTransactionScript(t *testing.T, harness Harness, script queries.Transac
 func TestTransactionScriptPrepared(t *testing.T, harness Harness, script queries.TransactionTest) bool {
 	return t.Run(script.Name, func(t *testing.T) {
 		harness.Setup(setup.MydbData)
-		e := mustNewEngine(t, harness)
+		e := MustNewEngine(t, harness)
 		defer e.Close()
 		TestTransactionScriptWithEngine(t, e, harness, script, true)
 	})
@@ -364,42 +414,7 @@ func TestTransactionScriptWithEngine(t *testing.T, e QueryEngine, harness Harnes
 }
 
 // TestQuery runs a query on the engine given and asserts that results are as expected.
-// TODO: this should take en engine
-func TestQuery(t *testing.T, harness Harness, q string, expected []sql.Row, expectedCols []*sql.Column, bindings map[string]sqlparser.Expr) {
-	testQuery(t, harness, q, expected, expectedCols, bindings, queries.WrapBehavior_Unwrap)
-}
-
-func testQuery(t *testing.T, harness Harness, q string, expected []sql.Row, expectedCols []*sql.Column, bindings map[string]sqlparser.Expr, wrapBehavior queries.WrapBehavior) {
-	t.Run(q, func(t *testing.T) {
-		if sh, ok := harness.(SkippingHarness); ok {
-			if sh.SkipQueryTest(q) {
-				t.Skipf("Skipping query %s", q)
-			}
-		}
-
-		e := mustNewEngine(t, harness)
-		defer e.Close()
-		ctx := NewContext(harness)
-		testQueryWithContext(t, ctx, e, harness, q, expected, expectedCols, bindings, nil, wrapBehavior)
-	})
-}
-
-// TestQuery runs a query on the engine given and asserts that results are as expected.
-func TestQuery2(t *testing.T, harness Harness, e QueryEngine, q string, expected []sql.Row, expectedCols []*sql.Column, bindings map[string]sqlparser.Expr) {
-	t.Run(q, func(t *testing.T) {
-		if sh, ok := harness.(SkippingHarness); ok {
-			if sh.SkipQueryTest(q) {
-				t.Skipf("Skipping query %s", q)
-			}
-		}
-
-		ctx := NewContext(harness)
-		TestQueryWithContext(t, ctx, e, harness, q, expected, expectedCols, bindings, nil)
-	})
-}
-
-// TODO: collapse into TestQuery
-func TestQueryWithEngine(t *testing.T, harness Harness, e QueryEngine, tt queries.QueryTest) {
+func TestQuery(t *testing.T, harness Harness, e QueryEngine, tt queries.QueryTest) {
 	t.Run(tt.Query, func(t *testing.T) {
 		if sh, ok := harness.(SkippingHarness); tt.Skip || (IsServerEngine(e) && tt.SkipServerEngine) ||
 			(ok && sh.SkipQueryTest(tt.Query)) {
@@ -412,7 +427,7 @@ func TestQueryWithEngine(t *testing.T, harness Harness, e QueryEngine, tt querie
 			AssertErr(t, e, harness, tt.Query, tt.Bindings, tt.ExpectedErr)
 		} else if tt.ExpectedErrStr != "" {
 			AssertErrWithCtx(t, e, harness, ctx, tt.Query, tt.Bindings, nil, tt.ExpectedErrStr)
-		} else if tt.ExpectedWarning != 0 {
+		} else if !tt.SkipWarnings && tt.ExpectedWarning != 0 {
 			AssertWarningAndTestQuery(t, e, ctx, harness,
 				tt.Query,
 				tt.Expected,
@@ -423,7 +438,21 @@ func TestQueryWithEngine(t *testing.T, harness Harness, e QueryEngine, tt querie
 				false,
 			)
 		} else {
-			TestQueryWithContext(t, ctx, e, harness, tt.Query, tt.Expected, tt.ExpectedColumns, tt.Bindings, nil)
+			testQueryWithContext(t, ctx, e, harness, tt.Query, tt.Expected, tt.ExpectedColumns, tt.Bindings, nil, tt.WrapBehavior)
+		}
+		if tt.UsesValueRowIter && harness.SupportsValueRow() {
+			var underlyingEngine QueryEngine
+			if sqe, ok := e.(*ServerQueryEngine); ok {
+				underlyingEngine = sqe.engine
+			} else {
+				underlyingEngine = e
+			}
+			_, iter := runQuery(t, ctx, underlyingEngine, tt.Query, tt.Bindings, nil)
+			valueRowIter, ok := iter.(sql.ValueRowIter)
+			isValueRowIter := ok && valueRowIter.IsValueRowIter(ctx)
+			valueRowWriter, ok := iter.(sql.ValueRowWriter)
+			isValueRowWriter := ok && valueRowWriter.IsValueRowWriter(ctx)
+			require.True(t, isValueRowIter || isValueRowWriter)
 		}
 	})
 }
@@ -454,16 +483,8 @@ func testQueryWithContext(
 	qFlags *sql.QueryFlags,
 	wrapBehavior queries.WrapBehavior,
 ) {
-	ctx = ctx.WithQuery(q)
 	require := require.New(t)
-	if len(bindings) > 0 {
-		_, err := e.PrepareQuery(ctx, q)
-		require.NoError(err)
-	}
-
-	sch, iter, _, err := e.QueryWithBindings(ctx, q, nil, bindings, qFlags)
-	require.NoError(err, "Unexpected error for query %s: %s", q, err)
-
+	sch, iter := runQuery(t, ctx, e, q, bindings, qFlags)
 	rows, err := sql.RowIterToRows(ctx, iter)
 	require.NoError(err, "Unexpected error for query %s: %s", q, err)
 
@@ -476,9 +497,23 @@ func testQueryWithContext(
 	validateEngine(t, ctx, harness, e)
 }
 
-func GetFilterIndex(n sql.Node) sql.IndexLookup {
+func runQuery(t *testing.T, ctx *sql.Context, e QueryEngine, q string, bindings map[string]sqlparser.Expr,
+	qFlags *sql.QueryFlags,
+) (sql.Schema, sql.RowIter) {
+	ctx = ctx.WithQuery(q)
+	if len(bindings) > 0 {
+		_, err := e.PrepareQuery(ctx, q)
+		require.NoError(t, err)
+	}
+
+	sch, iter, _, err := e.QueryWithBindings(ctx, q, nil, bindings, qFlags)
+	require.NoError(t, err, "Unexpected error for query %s: %s", q, err)
+	return sch, iter
+}
+
+func GetFilterIndex(ctx *sql.Context, n sql.Node) sql.IndexLookup {
 	var lookup sql.IndexLookup
-	transform.InspectUp(n, func(n sql.Node) bool {
+	transform.InspectUp(ctx, n, func(ctx *sql.Context, n sql.Node) bool {
 		switch n := n.(type) {
 		case *plan.IndexedTableAccess:
 			lookup = plan.GetIndexLookup(n)
@@ -501,7 +536,7 @@ func TestQueryWithIndexCheck(t *testing.T, ctx *sql.Context, e QueryEngine, harn
 	if !IsServerEngine(e) {
 		node, err := e.AnalyzeQuery(ctx, q)
 		require.NoError(err, "Unexpected error for query %s: %s", q, err)
-		require.True(CheckIndexedAccess(node), "expected plan to have index, but found: %s", sql.DebugString(node))
+		require.True(CheckIndexedAccess(ctx, node), "expected plan to have index, but found: %s", sql.DebugString(ctx, node))
 	}
 
 	sch, iter, _, err := e.QueryWithBindings(ctx, q, nil, bindings, nil)
@@ -519,9 +554,9 @@ func TestQueryWithIndexCheck(t *testing.T, ctx *sql.Context, e QueryEngine, harn
 	validateEngine(t, ctx, harness, e)
 }
 
-func CheckIndexedAccess(n sql.Node) bool {
+func CheckIndexedAccess(ctx *sql.Context, n sql.Node) bool {
 	var hasIndex bool
-	transform.InspectWithOpaque(n, func(n sql.Node) bool {
+	transform.InspectWithOpaque(ctx, n, func(ctx *sql.Context, n sql.Node) bool {
 		if n == nil {
 			return false
 		}
@@ -541,7 +576,7 @@ func TestPreparedQuery(t *testing.T, harness Harness, q string, expected []sql.R
 				t.Skipf("Skipping query %s", q)
 			}
 		}
-		e := mustNewEngine(t, harness)
+		e := MustNewEngine(t, harness)
 		defer e.Close()
 		ctx := NewContext(harness)
 		TestPreparedQueryWithContext(t, ctx, e, harness, q, expected, expectedCols, nil, false)
@@ -550,6 +585,9 @@ func TestPreparedQuery(t *testing.T, harness Harness, q string, expected []sql.R
 
 func TestPreparedQueryWithEngine(t *testing.T, harness Harness, e QueryEngine, tt queries.QueryTest) {
 	t.Run(tt.Query, func(t *testing.T) {
+		if tt.Skip || tt.SkipPrepared {
+			t.Skipf("Skipping query %s", tt.Query)
+		}
 		if sh, ok := harness.(SkippingHarness); ok {
 			if sh.SkipQueryTest(tt.Query) {
 				t.Skipf("Skipping query %s", tt.Query)
@@ -561,11 +599,11 @@ func TestPreparedQueryWithEngine(t *testing.T, harness Harness, e QueryEngine, t
 			AssertErr(t, e, harness, tt.Query, tt.Bindings, tt.ExpectedErr)
 		} else if tt.ExpectedErrStr != "" {
 			AssertErrWithCtx(t, e, harness, ctx, tt.Query, tt.Bindings, nil, tt.ExpectedErrStr)
-		} else if tt.ExpectedWarning != 0 {
+		} else if !tt.SkipWarnings && tt.ExpectedWarning != 0 {
 			AssertWarningAndTestPreparedQuery(t, e, ctx, harness, tt.Query, tt.Expected, tt.ExpectedColumns,
 				tt.ExpectedWarning, tt.ExpectedWarningsCount, tt.ExpectedWarningMessageSubstring, false)
 		} else {
-			TestPreparedQueryWithContext(t, ctx, e, harness, tt.Query, tt.Expected, tt.ExpectedColumns, nil, false)
+			TestPreparedQueryWithContext(t, ctx, e, harness, tt.Query, tt.Expected, tt.ExpectedColumns, tt.Bindings, false)
 		}
 	})
 }
@@ -616,6 +654,11 @@ func injectBindVarsAndPrepare(
 	}
 
 	switch p := parsed.(type) {
+	case *sqlparser.DDL:
+		// View definitions persist beyond this statement and cannot retain bind variables.
+		if p.ViewSpec != nil {
+			return q, nil, nil
+		}
 	case *sqlparser.Load, *sqlparser.Prepare, *sqlparser.Execute:
 		// LOAD DATA, PREPARE, and EXECUTE queries cannot be used as prepared statements
 		return q, nil, nil
@@ -642,6 +685,12 @@ func injectBindVarsAndPrepare(
 	var skipTypeConv bool
 	err = sqlparser.Walk(func(n sqlparser.SQLNode) (kontinue bool, err error) {
 		switch sqlVal := n.(type) {
+		case *sqlparser.UnaryExpr:
+			// Character set introducers require a literal, not a bind variable.
+			// Preserve the entire expression, including any COLLATE clause.
+			if strings.HasPrefix(strings.TrimSpace(sqlVal.Operator), "_") {
+				return false, nil
+			}
 		case *sqlparser.SQLVal:
 			if n == nil {
 				return false, nil
@@ -676,7 +725,7 @@ func injectBindVarsAndPrepare(
 
 	buf := sqlparser.NewTrackedBuffer(nil)
 	parsed.Format(buf)
-	ctx.Session.PrepareQuery(buf.String(), parsed)
+	ctx.Session.PrepareQuery(buf.String(), buf.String(), parsed)
 
 	_, isDatabaser := resPlan.(sql.Databaser)
 
@@ -715,7 +764,7 @@ func runQueryPreparedWithCtx(t *testing.T, ctx *sql.Context, e QueryEngine, q st
 	if checkIndexedAccess {
 		n, err := e.AnalyzeQuery(ctx, q)
 		require.NoError(t, err)
-		require.True(t, CheckIndexedAccess(n), "expected plan to have index, but found: %s", sql.DebugString(n))
+		require.True(t, CheckIndexedAccess(ctx, n), "expected plan to have index, but found: %s", sql.DebugString(ctx, n))
 	}
 
 	sch, iter, _, err := e.QueryWithBindings(ctx, q, nil, bindVars, nil)
@@ -725,11 +774,6 @@ func runQueryPreparedWithCtx(t *testing.T, ctx *sql.Context, e QueryEngine, q st
 
 	rows, err := sql.RowIterToRows(ctx, iter)
 	return rows, sch, err
-}
-
-// CustomValueValidator is an interface for custom validation of values in the result set
-type CustomValueValidator interface {
-	Validate(interface{}) (bool, error)
 }
 
 // toSQL converts the given expected value into appropriate type of given column.
@@ -811,7 +855,7 @@ func checkResultsDefault(t *testing.T, ctx *sql.Context, expected []sql.Row, exp
 	for i, row := range widenedExpected {
 		for j, field := range row {
 			// Special case for custom values
-			if cvv, isCustom := field.(CustomValueValidator); isCustom {
+			if cvv, isCustom := field.(testutils.CustomValueValidator); isCustom {
 				if i >= len(widenedRows) {
 					continue
 				}
@@ -927,10 +971,10 @@ func widenValue(t *testing.T, v interface{}) (vw interface{}) {
 	case float32:
 		// casting it to float64 causes approximation, which doesn't work for server engine results.
 		vw, _ = strconv.ParseFloat(fmt.Sprintf("%v", v), 64)
-	case decimal.Decimal:
+	case *apd.Decimal:
 		// The exact expected decimal type value cannot be defined in enginetests,
 		// so convert the result to string format, which is the value we get on sql shell.
-		vw = x.StringFixed(x.Exponent() * -1)
+		vw = x.Text('f')
 	default:
 		vw = v
 	}
@@ -1091,6 +1135,8 @@ func AssertErrPreparedWithCtx(t *testing.T, e QueryEngine, harness Harness, ctx 
 		err = sql.UnwrapError(err)
 		if !IsServerEngine(e) {
 			require.True(t, expectedErrKind.Is(err), "Expected error of type %s but got %s", expectedErrKind, err)
+		} else {
+			t.Skipf("Unimplemented error kind check for harness %T", harness)
 		}
 	}
 	// If there are multiple error strings then we only match against the first
@@ -1150,10 +1196,11 @@ func AssertWarningAndTestQuery(
 			}
 		}
 		if len(expectedWarningMessageSubstring) > 0 {
-			// Not ideal. All messages must have the same substring for a given test.
+			var warningMsg string
 			for _, warning := range ctx.Warnings() {
-				assert.Contains(t, warning.Message, expectedWarningMessageSubstring, "Unexpected warning message")
+				warningMsg += warning.Message
 			}
+			assert.Contains(t, warningMsg, expectedWarningMessageSubstring, "Unexpected warning message")
 		}
 	}
 
@@ -1274,7 +1321,7 @@ func RunWriteQueryTest(t *testing.T, harness Harness, tt queries.WriteQueryTest)
 			t.Skip()
 			return
 		}
-		e := mustNewEngine(t, harness)
+		e := MustNewEngine(t, harness)
 		defer e.Close()
 		RunWriteQueryTestWithEngine(t, harness, e, tt)
 	})
@@ -1323,19 +1370,16 @@ func runWriteQueryTestPrepared(t *testing.T, harness Harness, tt queries.WriteQu
 	t.Run(tt.WriteQuery, func(t *testing.T) {
 		if tt.Skip {
 			t.Skip()
-			return
 		}
 		if sh, ok := harness.(SkippingHarness); ok {
 			if sh.SkipQueryTest(tt.WriteQuery) {
-				t.Logf("Skipping query %s", tt.WriteQuery)
-				return
+				t.Skipf("Skipping query %s", tt.WriteQuery)
 			}
 			if sh.SkipQueryTest(tt.SelectQuery) {
-				t.Logf("Skipping query %s", tt.SelectQuery)
-				return
+				t.Skipf("Skipping query %s", tt.SelectQuery)
 			}
 		}
-		e := mustNewEngine(t, harness)
+		e := MustNewEngine(t, harness)
 		defer e.Close()
 		ctx := NewContext(harness)
 		TestPreparedQueryWithContext(t, ctx, e, harness, tt.WriteQuery, tt.ExpectedWriteResult, nil, tt.Bindings, false)
@@ -1350,28 +1394,31 @@ func runGenericErrorTest(t *testing.T, h Harness, tt queries.GenericErrorQueryTe
 				t.Skipf("skipping query %s", tt.Query)
 			}
 		}
-		e := mustNewEngine(t, h)
+		e := MustNewEngine(t, h)
 		defer e.Close()
 		AssertErr(t, e, h, tt.Query, nil, nil)
 	})
 }
 
-func runQueryErrorTest(t *testing.T, h Harness, tt queries.QueryErrorTest) {
+func runQueryErrorTest(t *testing.T, h Harness, tt queries.QueryErrorTest, setup ...string) {
 	t.Run(tt.Query, func(t *testing.T) {
 		if sh, ok := h.(SkippingHarness); ok {
 			if sh.SkipQueryTest(tt.Query) {
 				t.Skipf("skipping query %s", tt.Query)
 			}
 		}
-		e := mustNewEngine(t, h)
+		e := MustNewEngine(t, h)
+		defer e.Close()
+		for _, q := range setup {
+			RunQueryWithContext(t, e, h, nil, q)
+		}
 		tfp, ok := e.EngineAnalyzer().Catalog.DbProvider.(sql.TableFunctionProvider)
 		if !ok {
-			return
+			t.Skip("database provider does not implement sql.TableFunctionProvider")
 		}
 		newPro, err := tfp.WithTableFunctions(memory.NormalDistTable{})
 		require.NoError(t, err)
 		e.EngineAnalyzer().Catalog.DbProvider = newPro.(sql.DatabaseProvider)
-		defer e.Close()
 		if tt.ExpectedErrStr == "" {
 			AssertErr(t, e, h, tt.Query, nil, tt.ExpectedErr)
 		} else {

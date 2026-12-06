@@ -16,7 +16,6 @@ package json
 
 import (
 	"context"
-	goJson "encoding/json"
 	"fmt"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -25,14 +24,6 @@ import (
 
 var ErrInvalidPath = fmt.Errorf("Invalid JSON path expression")
 var ErrPathWildcard = fmt.Errorf("Path expressions may not contain the * and ** tokens")
-
-type invalidJson string
-
-var _ error = invalidJson("")
-
-func (err invalidJson) Error() string {
-	return "invalid json"
-}
 
 // getMutableJSONVal returns a JSONValue from the given row and expression. The underling value is deeply copied so that
 // you are free to use the mutation functions on the returned value.
@@ -61,6 +52,16 @@ func getJSONDocumentFromRow(ctx *sql.Context, row sql.Row, json sql.Expression) 
 		return nil, err
 	}
 
+	// A large text value can arrive as a lazily loaded StringWrapper. Unwrap it
+	// so it follows the string path below.
+	if sw, ok := js.(sql.StringWrapper); ok {
+		s, err := sw.Unwrap(ctx)
+		if err != nil {
+			return nil, err
+		}
+		js = s
+	}
+
 	var jsonData interface{}
 
 	switch jsType := js.(type) {
@@ -71,8 +72,8 @@ func getJSONDocumentFromRow(ctx *sql.Context, row sql.Row, json sql.Expression) 
 		if err != nil {
 			return nil, err
 		}
-		if err = goJson.Unmarshal(strData.([]byte), &jsonData); err != nil {
-			return nil, invalidJson(jsType)
+		if err = types.JsonUnmarshal(strData.([]byte), &jsonData); err != nil {
+			return nil, err
 		}
 		return types.JSONDocument{Val: jsonData}, nil
 	case sql.JSONWrapper:
@@ -80,16 +81,6 @@ func getJSONDocumentFromRow(ctx *sql.Context, row sql.Row, json sql.Expression) 
 	default:
 		return nil, sql.ErrInvalidArgument.New(fmt.Sprintf("%v", js))
 	}
-}
-
-func getJsonFunctionError(functionName string, argumentPosition int, err error) error {
-	if sql.ErrInvalidArgument.Is(err) {
-		return sql.ErrInvalidJSONArgument.New(argumentPosition, functionName)
-	}
-	if ij, ok := err.(invalidJson); ok {
-		return sql.ErrInvalidJSONText.New(argumentPosition, functionName, string(ij))
-	}
-	return err
 }
 
 // MutableJsonDoc returns a copy of |wrapper| that can be safely mutated.
@@ -123,6 +114,10 @@ func buildPath(ctx *sql.Context, pathExp sql.Expression, row sql.Row) (*string, 
 	}
 	if path == nil {
 		return nil, nil
+	}
+	path, err = sql.UnwrapAny(ctx, path)
+	if err != nil {
+		return nil, err
 	}
 	if s, ok := path.(string); ok {
 		return &s, nil

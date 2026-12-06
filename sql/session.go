@@ -24,11 +24,12 @@ import (
 	"time"
 
 	"github.com/dolthub/vitess/go/vt/sqlparser"
-
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/dolthub/go-mysql-server/sql/sqlredact"
 )
 
 type key uint
@@ -62,6 +63,9 @@ type Client struct {
 
 // Session holds the session data.
 type Session interface {
+	// EngineVariablesProvider returns the bundle of the engine that owns this session, or nil for a session
+	// that is not attached to an engine, such as one created by NewBaseSession.
+	EngineVariablesProvider
 	// Address of the server.
 	Address() string
 	// Client returns the user of the session.
@@ -78,24 +82,31 @@ type Session interface {
 	// SetUserVariable sets the given user variable to the value given for this session, or creates it for this session.
 	SetUserVariable(ctx *Context, varName string, value interface{}, typ Type) error
 	// GetSessionVariable returns this session's value of the system variable with the given name.
-	// To access global scope, use sql.SystemVariables.GetGlobal instead.
+	// To access global scope, use ctx.SystemVariables().GetGlobal instead.
 	GetSessionVariable(ctx *Context, sysVarName string) (interface{}, error)
 	// GetSessionVariableDefault returns this session's default value of the system variable with the given name.
-	// To access global scope, use sql.SystemVariables.GetGlobal instead.
+	// To access global scope, use ctx.SystemVariables().GetGlobal instead.
 	GetSessionVariableDefault(ctx *Context, sysVarName string) (interface{}, error)
 	// GetUserVariable returns this session's value of the user variable with the given name, along with its most
 	// appropriate type.
 	GetUserVariable(ctx *Context, varName string) (Type, interface{}, error)
 	// GetAllSessionVariables returns a copy of all session variable values.
 	GetAllSessionVariables() map[string]interface{}
+	// SetTransactionLocalVariable sets the transaction-local value of the system variable with the given name
+	// (Postgres's SET LOCAL). The value overrides the variable's session value (as returned by GetSessionVariable)
+	// until ClearTransactionLocalVariables is called
+	SetTransactionLocalVariable(ctx *Context, sysVarName string, value interface{}) error
+	// ClearTransactionLocalVariables removes all transaction-local system variable values, restoring the session
+	// value of every variable overridden
+	ClearTransactionLocalVariables(ctx *Context) error
 	// GetStatusVariable returns the value of the status variable with session scope with the given name.
-	// To access global scope, use sql.StatusVariables instead.
+	// To access global scope, use ctx.StatusVariables() instead.
 	GetStatusVariable(ctx *Context, statVarName string) (interface{}, error)
 	// SetStatusVariable sets the value of the status variable with session scope with the given name.
-	// To access global scope, use sql.StatusVariables.GetGlobal instead.
+	// To access global scope, use ctx.StatusVariables().GetGlobal instead.
 	SetStatusVariable(ctx *Context, statVarName string, val interface{}) error
 	// GetAllStatusVariables returns a map of all status variables with session scope and their values.
-	// To access global scope, use sql.StatusVariables instead.
+	// To access global scope, use ctx.StatusVariables() instead.
 	GetAllStatusVariables(ctx *Context) map[string]StatusVarValue
 	// IncrementStatusVariable increments the value of the status variable by the integer value
 	IncrementStatusVariable(ctx *Context, statVarName string, val int)
@@ -105,6 +116,10 @@ type Session interface {
 	GetStoredProcParam(name string) *StoredProcParam
 	// SetStoredProcParam sets the Stored Procedure Parameter of the given name to the given val.
 	SetStoredProcParam(name string, val any) error
+	// IsInCall returns if the current Session is within a Stored Procedure call
+	IsInCall() bool
+	// SetInCall marks whether a Session is within a Stored Procedure call
+	SetInCall(bool)
 	// GetCurrentDatabase gets the current database for this session
 	GetCurrentDatabase() string
 	// SetCurrentDatabase sets the current database for this session
@@ -178,12 +193,12 @@ type Session interface {
 	// ValidateSession provides integrators a chance to do any custom validation of this session before any query is
 	// executed in it. For example, Dolt uses this hook to validate that the session's working set is valid.
 	ValidateSession(ctx *Context) error
-	// PrepareQuery saves a parsed query AST to the session map keyed by `query`.
-	PrepareQuery(query string, stmt sqlparser.Statement)
+	// PrepareQuery saves a parsed query AST and its SQL text to the session map keyed by `name`.
+	PrepareQuery(name, query string, stmt sqlparser.Statement)
 	// UnprepareQuery removes the saved query
-	UnprepareQuery(query string)
-	// GetPreparedQuery retrieves the saved query AST along with a bool indicating if it was found.
-	GetPreparedQuery(query string) (sqlparser.Statement, bool)
+	UnprepareQuery(name string)
+	// GetPreparedQuery retrieves the saved query AST and its SQL text along with a bool indicating if it was found.
+	GetPreparedQuery(name string) (sqlparser.Statement, string, bool)
 	// CacheQuery saves a parsed query AST to the session.
 	CacheQuery(query string, stmt sqlparser.Statement)
 	// GetCachedQuery retrieves the saved query AST along with a bool indicating it was found.
@@ -283,19 +298,87 @@ type Context struct {
 	queryTime time.Time
 	context.Context
 	Session
-	ProcessList ProcessList
-	services    Services
-	tracer      trace.Tracer
-	rootSpan    trace.Span
-	Memory      *MemoryManager
-	query       string
-	pid         uint64
-	interpreted bool
-	Version     AnalyzerVersion
+	engineVariables *EngineVariables
+	ProcessList     ProcessList
+	services        Services
+	tracer          trace.Tracer
+	Memory          *MemoryManager
+	query           string
+	pid             uint64
+	interpreted     bool
+	subStatement    bool
+	Version         AnalyzerVersion
+	// traceRedactionEnabled, when true, opts the context into SQL
+	// trace redaction. The zero value (false) means redaction is
+	// disabled — opt-in to preserve backward compatibility with
+	// trace consumers that already read the parse-span "query"
+	// attribute and rowexec table-name attrs verbatim. Toggle with
+	// WithTraceRedaction.
+	traceRedactionEnabled bool
+	// redactionMapping is allocated by NewContext when redaction is
+	// enabled (eager — never lazy after construction). It captures
+	// the original → token substitution so resolved-name attributes
+	// (rowexec spans) can be redacted with the same tokens as the
+	// parsed query.
+	redactionMapping *sqlredact.Mapping
 }
 
 // ContextOption is a function to configure the context.
 type ContextOption func(*Context)
+
+// EngineVariablesProvider is implemented by sessions and process lists that
+// retain the variable bundle of their engine.
+type EngineVariablesProvider interface {
+	EngineVariables() *EngineVariables
+}
+
+// WithEngineVariables binds a context to a complete engine variable bundle.
+// A session supplied separately must belong to the same bundle before engine
+// execution. A nil or incomplete bundle causes a panic.
+func WithEngineVariables(vars *EngineVariables) ContextOption {
+	requireEngineVariables(vars)
+	return func(ctx *Context) { ctx.engineVariables = vars }
+}
+
+// EngineVariables returns the context's engine variables, falling back to its session's.
+func (c *Context) EngineVariables() *EngineVariables {
+	if c == nil {
+		return nil
+	}
+	if c.engineVariables != nil {
+		return c.engineVariables
+	}
+	if c.Session != nil {
+		return c.Session.EngineVariables()
+	}
+	return nil
+}
+
+// SystemVariables returns the active system registry.
+func (c *Context) SystemVariables() SystemVariableRegistry {
+	return c.EngineVariables().System
+}
+
+// StatusVariables returns the active status registry.
+func (c *Context) StatusVariables() StatusVariableRegistry {
+	return c.EngineVariables().Status
+}
+
+// NewContextWithVariables requires a complete bundle and, unless a session is
+// supplied, snapshots a session from it before returning the context.
+func NewContextWithVariables(ctx context.Context, vars *EngineVariables, opts ...ContextOption) *Context {
+	opts = append([]ContextOption{WithEngineVariables(vars)}, opts...)
+	return NewContext(ctx, opts...)
+}
+
+// ContextFactoryWithVariables returns a factory suitable for an engine-owned
+// server or background worker.
+func ContextFactoryWithVariables(vars *EngineVariables) ContextFactory {
+	requireEngineVariables(vars)
+	return func(ctx context.Context, opts ...ContextOption) *Context {
+		return NewContextWithVariables(ctx, vars, opts...)
+	}
+}
 
 // WithSession adds the given session to the context.
 func WithSession(s Session) ContextOption {
@@ -332,11 +415,11 @@ func WithMemoryManager(m *MemoryManager) ContextOption {
 	}
 }
 
-// WithRootSpan sets the root span of the context.
-func WithRootSpan(s trace.Span) ContextOption {
-	return func(ctx *Context) {
-		ctx.rootSpan = s
-	}
+// WithRootSpan does nothing.
+//
+// Deprecated: a Context no longer carries a root span. Whoever starts a span is responsible for ending it.
+func WithRootSpan(trace.Span) ContextOption {
+	return func(*Context) {}
 }
 
 func WithProcessList(p ProcessList) ContextOption {
@@ -350,6 +433,98 @@ func WithServices(services Services) ContextOption {
 	return func(ctx *Context) {
 		ctx.services = services
 	}
+}
+
+// WithTraceRedaction toggles SQL redaction for trace span attributes
+// on this context. The default (no option) is DISABLED — opt-in so
+// existing consumers of the parse-span "query" attribute and
+// rowexec table-name attrs aren't surprised by a sudden token
+// substitution on a minor-version upgrade. Pass
+// WithTraceRedaction(true) to enable redaction at deployments where
+// trace data flows to multi-tenant or long-term storage.
+func WithTraceRedaction(enabled bool) ContextOption {
+	return func(ctx *Context) {
+		ctx.traceRedactionEnabled = enabled
+	}
+}
+
+// TraceRedactionEnabled reports whether SQL trace redaction is
+// active for this context. Returns false for nil contexts.
+func (c *Context) TraceRedactionEnabled() bool {
+	if c == nil {
+		return false
+	}
+	return c.traceRedactionEnabled
+}
+
+// RedactionMapping returns the per-query redaction mapping. It is
+// eagerly allocated by NewContext when redaction is enabled, so
+// concurrent rowexec spans never race on lazy initialization.
+// Returns nil when redaction is disabled or the context is nil.
+func (c *Context) RedactionMapping() *sqlredact.Mapping {
+	if c == nil || !c.traceRedactionEnabled {
+		return nil
+	}
+	return c.redactionMapping
+}
+
+// RedactQueryForTrace returns query in its trace-safe form. When
+// redaction is enabled, it parses the query and populates this
+// context's mapping (in place — the pointer is never replaced after
+// NewContext) with the substitutions, then returns the redacted
+// text. On parse failure it returns sqlredact.UnparseableMarker;
+// the parse error itself is intentionally swallowed so
+// trace-attribute callers don't need an error path.
+//
+// When redaction is disabled (the default), the input is returned
+// unchanged.
+func (c *Context) RedactQueryForTrace(query string) string {
+	if c == nil || !c.traceRedactionEnabled {
+		return query
+	}
+	// Populate THE EXISTING mapping (allocated eagerly in
+	// NewContext) rather than replacing it. The mapping pointer is
+	// already shared with in-flight rowexec spans; replacing it
+	// would race those reads. The Mapping's internal mutex covers
+	// the writes done here.
+	redacted, _ := sqlredact.RedactSQLForTraceInto(query, c.redactionMapping)
+	return redacted
+}
+
+// RedactNameForTrace returns name in its trace-safe form using this
+// context's identifier-namespace mapping. Tokens are minted on first
+// use, so a name appearing only in a rowexec span (never in the
+// parsed SQL) still gets a stable token. When redaction is disabled
+// (the default), returns the input unchanged.
+func (c *Context) RedactNameForTrace(name string) string {
+	if c == nil || !c.traceRedactionEnabled {
+		return name
+	}
+	return c.redactionMapping.RedactIdent(name)
+}
+
+// redactedFragmentMarker is what RedactStringerForTrace returns for a
+// SQL fragment when redaction is enabled. We can't safely re-tokenize
+// arbitrary expression text against the per-query mapping (the
+// expression may reference identifiers that were never in the parsed
+// SQL — e.g. internal pushdown rewrites), so we drop the value
+// entirely. The plan-level span itself still fires and preserves
+// timing — only the textual attribute disappears.
+const redactedFragmentMarker = "<redacted>"
+
+// RedactStringerForTrace renders v.String() into a span-attribute-
+// safe form. Used at sites that previously emitted attribute.Stringer
+// for SQL fragments (e.g. LIMIT/OFFSET expressions) — calling
+// .String() on a sql.Expression can return arbitrary user-supplied
+// SQL text, so under redaction we substitute a fixed marker.
+//
+// Returns the original .String() output when redaction is disabled
+// (the default).
+func (c *Context) RedactStringerForTrace(v fmt.Stringer) string {
+	if c == nil || !c.traceRedactionEnabled {
+		return v.String()
+	}
+	return redactedFragmentMarker
 }
 
 var ctxNowFunc = time.Now
@@ -393,11 +568,9 @@ func Now() time.Time {
 
 type ContextFactory func(context.Context, ...ContextOption) *Context
 
-// NewContext creates a new query context. Options can be passed to configure
-// the context. If some aspect of the context is not configure, the default
-// value will be used.
-// By default, the context will have an empty base session, a noop tracer and
-// a memory manager using the process reporter.
+// NewContext creates a new query context. Without a session or variable bundle
+// option, it uses a NewBaseSession, which has no engine variables. The default
+// tracer is a noop and the memory manager uses the process reporter.
 func NewContext(
 	ctx context.Context,
 	opts ...ContextOption,
@@ -419,7 +592,19 @@ func NewContext(
 		c.ProcessList = EmptyProcessList{}
 	}
 	if c.Session == nil {
-		c.Session = NewBaseSession()
+		if c.engineVariables != nil {
+			c.Session = NewBaseSessionWithVariables(c.engineVariables)
+		} else {
+			c.Session = NewBaseSession()
+		}
+	}
+	// Eager-allocate the redaction mapping so concurrent callers
+	// (parallel rowexec spans firing while RedactQueryForTrace is
+	// still running on another goroutine) never race on a nil-check
+	// followed by an allocation. The Mapping itself synchronizes
+	// concurrent mints internally.
+	if c.traceRedactionEnabled {
+		c.redactionMapping = sqlredact.NewMapping()
 	}
 
 	return c
@@ -432,8 +617,11 @@ func (c *Context) ApplyOpts(opts ...ContextOption) {
 	}
 }
 
-// NewEmptyContext returns a default context with default values. When an existing context is available, it is preferred
-// to call ctx.NewContext to ensure that integrator-specific overrides are retained in the new context.
+// NewEmptyContext returns a context that is not attached to an engine, for
+// evaluating expressions. Its session comes from NewBaseSession, so it has no
+// engine variables and SystemVariables() and StatusVariables() panic.
+// When an existing context is available, prefer ctx.NewContext to retain its
+// engine variables and other overrides.
 func NewEmptyContext() *Context {
 	return NewContext(context.TODO())
 }
@@ -443,6 +631,24 @@ func NewEmptyContext() *Context {
 // running in a standard environment.
 func (c *Context) IsInterpreted() bool {
 	return c.interpreted
+}
+
+// WithSubStatement returns a copy of this context for running statements as part of the current one, as a trigger
+// does, including the statements of a procedure the trigger calls. MySQL restricts what such statements may do, e.g.
+// they can't end the enclosing statement's transaction.
+func (c *Context) WithSubStatement() *Context {
+	if c == nil {
+		return nil
+	}
+
+	nc := *c
+	nc.subStatement = true
+	return &nc
+}
+
+// IsSubStatement returns whether this context runs statements as part of an enclosing statement. See WithSubStatement.
+func (c *Context) IsSubStatement() bool {
+	return c != nil && c.subStatement
 }
 
 // Pid returns the process id associated with this context.
@@ -541,14 +747,6 @@ func (c *Context) WithClient(client Client) *Context {
 	return &nc
 }
 
-// RootSpan returns the root span, if any.
-func (c *Context) RootSpan() trace.Span {
-	if c == nil {
-		return noopSpan
-	}
-	return c.rootSpan
-}
-
 // Error adds an error as warning to the session.
 func (c *Context) Error(code int, msg string, args ...interface{}) {
 	if c == nil || c.Session == nil {
@@ -626,6 +824,7 @@ func NewSpanIter(span trace.Span, iter RowIter) RowIter {
 	// In the default, non traced case, we should not bother with
 	// collecting the timings below.
 	if !span.IsRecording() {
+		span.End()
 		return iter
 	} else {
 		return &spanIter{
@@ -645,7 +844,31 @@ type spanIter struct {
 	done  bool
 }
 
+func (i *spanIter) WriteNextValueRow(ctx *Context, rows ValueRow) error {
+	return i.iter.(ValueRowWriter).WriteNextValueRow(ctx, rows)
+}
+
+func (i *spanIter) IsValueRowWriter(ctx *Context) bool {
+	childValueRowWriter, ok := i.iter.(ValueRowWriter)
+	return ok && childValueRowWriter.IsValueRowWriter(ctx)
+}
+
+func (i *spanIter) Columns() ColSet {
+	return i.iter.(ValueRowWriter).Columns()
+}
+
+func (i *spanIter) NextValueRow(ctx *Context) (ValueRow, error) {
+	return i.iter.(ValueRowIter).NextValueRow(ctx)
+}
+
+func (i *spanIter) IsValueRowIter(ctx *Context) bool {
+	childValueRowIter, ok := i.iter.(ValueRowIter)
+	return ok && childValueRowIter.IsValueRowIter(ctx)
+}
+
 var _ RowIter = (*spanIter)(nil)
+var _ ValueRowIter = (*spanIter)(nil)
+var _ ValueRowWriter = (*spanIter)(nil)
 
 func (i *spanIter) updateTimings(start time.Time) {
 	elapsed := time.Since(start)
@@ -745,8 +968,8 @@ func GetTmpdirSessionVar() string {
 func HasDefaultValue(ctx *Context, s Session, key string) (bool, interface{}) {
 	val, err := s.GetSessionVariable(ctx, key)
 	if err == nil {
-		sysVar, _, ok := SystemVariables.GetGlobal(key)
-		if ok {
+		sysVar, _, ok := ctx.SystemVariables().GetGlobal(key)
+		if ok && sysVar != nil {
 			v := sysVar.GetDefault()
 			return v == val, val
 		}

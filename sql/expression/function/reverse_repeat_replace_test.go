@@ -22,10 +22,11 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/go-mysql-server/sql/variables"
 )
 
 func TestReverse(t *testing.T) {
-	f := NewReverse(expression.NewGetField(0, types.LongText, "", false))
+	f := NewReverse(sql.NewEmptyContext(), expression.NewGetField(0, types.LongText, "", false))
 	testCases := []struct {
 		name     string
 		row      sql.Row
@@ -56,6 +57,7 @@ func TestReverse(t *testing.T) {
 
 func TestRepeat(t *testing.T) {
 	f := NewRepeat(
+		sql.NewEmptyContext(),
 		expression.NewGetField(0, types.LongText, "", false),
 		expression.NewGetField(1, types.Int32, "", false),
 	)
@@ -76,7 +78,7 @@ func TestRepeat(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Helper()
 			require := require.New(t)
-			ctx := sql.NewEmptyContext()
+			ctx := sql.NewContextWithVariables(t.Context(), variables.NewEngineVariables())
 
 			v, err := f.Eval(ctx, tt.row)
 			if tt.err {
@@ -91,6 +93,7 @@ func TestRepeat(t *testing.T) {
 
 func TestReplace(t *testing.T) {
 	f := NewReplace(
+		sql.NewEmptyContext(),
 		expression.NewGetField(0, types.LongText, "", false),
 		expression.NewGetField(1, types.LongText, "", false),
 		expression.NewGetField(2, types.LongText, "", false),

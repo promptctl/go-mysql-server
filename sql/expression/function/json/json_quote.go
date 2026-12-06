@@ -16,7 +16,6 @@ package json
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/dolthub/go-mysql-server/internal/strings"
 	"github.com/dolthub/go-mysql-server/sql"
@@ -42,7 +41,7 @@ var _ sql.FunctionExpression = (*JSONQuote)(nil)
 var _ sql.CollationCoercible = (*JSONQuote)(nil)
 
 // NewJSONQuote creates a new JSONQuote UDF.
-func NewJSONQuote(json sql.Expression) sql.Expression {
+func NewJSONQuote(ctx *sql.Context, json sql.Expression) sql.Expression {
 	return &JSONQuote{expression.UnaryExpressionStub{Child: json}}
 }
 
@@ -62,7 +61,7 @@ func (js *JSONQuote) String() string {
 }
 
 // Type implements the Expression interface.
-func (*JSONQuote) Type() sql.Type {
+func (*JSONQuote) Type(ctx *sql.Context) sql.Type {
 	return types.LongText
 }
 
@@ -72,16 +71,16 @@ func (*JSONQuote) CollationCoercibility(ctx *sql.Context) (collation sql.Collati
 }
 
 // WithChildren implements the Expression interface.
-func (js *JSONQuote) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (js *JSONQuote) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 1 {
 		return nil, sql.ErrInvalidChildrenNumber.New(js, len(children), 1)
 	}
-	return NewJSONQuote(children[0]), nil
+	return NewJSONQuote(ctx, children[0]), nil
 }
 
 // Eval implements the Expression interface.
 func (js *JSONQuote) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
-	typ := js.Child.Type()
+	typ := js.Child.Type(ctx)
 	if typ != types.Null && !types.IsText(typ) {
 		return nil, sql.ErrInvalidType.New(typ)
 	}
@@ -91,16 +90,9 @@ func (js *JSONQuote) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 		return val, err
 	}
 
-	ex, _, err := types.LongText.Convert(ctx, val)
+	str, _, err := types.ConvertToString(ctx, val, types.LongText, nil)
 	if err != nil {
 		return nil, err
-	}
-	if ex == nil {
-		return nil, nil
-	}
-	str, ok := ex.(string)
-	if !ok {
-		return nil, sql.ErrInvalidType.New(reflect.TypeOf(ex).String())
 	}
 
 	return strings.Quote(str), nil

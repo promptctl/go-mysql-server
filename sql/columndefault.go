@@ -14,13 +14,12 @@
 
 package sql
 
-import (
-	"fmt"
-)
+import "fmt"
 
 // ColumnDefaultValue is an expression representing the default value of a column. May represent both a default literal
 // and a default expression. A nil pointer of this type represents an implicit default value and is thus valid, so all
 // method calls will return without error.
+// TODO: This needs a better name because it's not always the default value. It can also be a generated or ON UPDATE value
 type ColumnDefaultValue struct {
 	// Expression is the expression representing this default value
 	Expr Expression
@@ -33,6 +32,8 @@ type ColumnDefaultValue struct {
 	// Parenthesized indicates whether the value was specified in parens or not; this is typically the opposite of the Literal field,
 	// but they can both be false in the case of now/current_timestamp for datetimes and timestamps.
 	Parenthesized bool
+	// ColName is the name of the column that owns this default value.
+	ColName string
 	// TODO: we need a generated marker here so we can tell them apart during analysis, maybe?
 }
 
@@ -80,19 +81,50 @@ func (e *ColumnDefaultValue) Eval(ctx *Context, r Row) (interface{}, error) {
 		return nil, ErrColumnDefaultReturnedNull.New()
 	}
 
-	if e.OutType != nil {
-		var inRange ConvertInRange
-		if roundType, isRoundType := e.OutType.(RoundingNumberType); isRoundType {
-			val, inRange, err = roundType.ConvertRound(ctx, val)
+	if e.OutType == nil {
+		return val, nil
+	}
+
+	var inRange ConvertInRange
+	switch outType := e.OutType.(type) {
+	case RoundingNumberType:
+		val, inRange, err = outType.ConvertRound(ctx, val)
+	case ExtendedType:
+		if exprType, ok := e.Expr.Type(ctx).(ExtendedType); ok && !outType.Equals(exprType) {
+			val, inRange, err = outType.ConvertToType(ctx, exprType, val, 'a')
 		} else {
 			val, inRange, err = e.OutType.Convert(ctx, val)
 		}
+	case TypeReencoder:
+		reenc, ok := e.Expr.Type(ctx).(TypeReencoder)
+		if !ok || val == nil {
+			val, inRange, err = e.OutType.Convert(ctx, val)
+			break
+		}
+		reencoder, ok := reenc.NewReencoder(e.OutType)
+		if !ok {
+			val, inRange, err = e.OutType.Convert(ctx, val)
+			break
+		}
+		var truncated bool
+		val, truncated, err = reencoder.Reencode(ctx, val)
 		if err != nil {
-			return nil, ErrIncompatibleDefaultType.New()
+			return nil, ErrIncompatibleDefaultType.Wrap(err)
 		}
-		if inRange != InRange {
-			return nil, ErrValueOutOfRange.New(val, e.OutType)
+		if truncated {
+			if err := StrictError(ctx, ErrDataTruncatedForColumn.New(e.ColName)); err != nil {
+				return nil, err
+			}
 		}
+		return val, nil
+	default:
+		val, inRange, err = e.OutType.Convert(ctx, val)
+	}
+	if err != nil {
+		return nil, ErrIncompatibleDefaultType.Wrap(err)
+	}
+	if inRange != InRange {
+		return nil, ErrValueOutOfRange.New(val, e.OutType)
 	}
 
 	return val, nil
@@ -119,14 +151,14 @@ func (e *ColumnDefaultValue) IsParenthesized() bool {
 }
 
 // IsNullable implements sql.Expression
-func (e *ColumnDefaultValue) IsNullable() bool {
+func (e *ColumnDefaultValue) IsNullable(ctx *Context) bool {
 	if e == nil {
 		return true
 	}
 	if !e.ReturnNil {
 		return false
 	}
-	return e.Expr.IsNullable()
+	return e.Expr.IsNullable(ctx)
 }
 
 // Resolved implements sql.Expression
@@ -174,27 +206,28 @@ func (e *ColumnDefaultValue) String() string {
 	return fmt.Sprintf("(%s)", str)
 }
 
-func (e *ColumnDefaultValue) DebugString() string {
+func (e *ColumnDefaultValue) DebugString(ctx *Context) string {
 	if e == nil {
 		return ""
 	}
 
 	if e.Literal {
-		return DebugString(e.Expr)
+		return DebugString(ctx, e.Expr)
 	} else if e.Parenthesized {
-		return fmt.Sprintf("parenthesized(%s)", DebugString(e.Expr))
+		return fmt.Sprintf("parenthesized(%s)", DebugString(ctx, e.Expr))
 	} else {
-		return fmt.Sprintf("(%s)", DebugString(e.Expr))
+		return fmt.Sprintf("(%s)", DebugString(ctx, e.Expr))
 	}
 }
 
 // Type implements sql.Expression
-func (e *ColumnDefaultValue) Type() Type {
+func (e *ColumnDefaultValue) Type(ctx *Context) Type {
 	if e == nil {
+		// TODO: This is not correct. The type should be types.Null. But that causes a cyclical import.
 		return nil
 	}
 	if e.OutType == nil {
-		return e.Expr.Type()
+		return e.Expr.Type(ctx)
 	}
 	return e.OutType
 }
@@ -208,7 +241,7 @@ func (e *ColumnDefaultValue) CollationCoercibility(ctx *Context) (collation Coll
 }
 
 // WithChildren implements sql.Expression
-func (e *ColumnDefaultValue) WithChildren(children ...Expression) (Expression, error) {
+func (e *ColumnDefaultValue) WithChildren(ctx *Context, children ...Expression) (Expression, error) {
 	if e == nil && len(children) == 0 {
 		return e, nil
 	}
@@ -218,9 +251,20 @@ func (e *ColumnDefaultValue) WithChildren(children ...Expression) (Expression, e
 	if e == nil {
 		isLiteral := len(children[0].Children()) == 0 //impossible to know, best guess
 		return NewColumnDefaultValue(children[0], e.OutType, isLiteral, !isLiteral, true)
-	} else {
-		return NewColumnDefaultValue(children[0], e.OutType, e.Literal, e.Parenthesized, e.ReturnNil)
 	}
+	ne := e.Copy()
+	ne.Expr = children[0]
+	return ne, nil
+}
+
+// Copy returns a shallow copy of the column default value, or nil if the
+// receiver is nil.
+func (e *ColumnDefaultValue) Copy() *ColumnDefaultValue {
+	if e == nil {
+		return nil
+	}
+	copied := *e
+	return &copied
 }
 
 // CheckType validates that the ColumnDefaultValue has the correct type.
@@ -264,7 +308,7 @@ func (u UnresolvedColumnDefault) String() string {
 	return u.ExprString
 }
 
-func (u UnresolvedColumnDefault) Type() Type {
+func (u UnresolvedColumnDefault) Type(ctx *Context) Type {
 	panic("UnresolvedColumnDefault is a placeholder node, but Type() was called")
 }
 
@@ -273,7 +317,7 @@ func (UnresolvedColumnDefault) CollationCoercibility(ctx *Context) (collation Co
 	return Collation_binary, 7
 }
 
-func (u UnresolvedColumnDefault) IsNullable() bool {
+func (u UnresolvedColumnDefault) IsNullable(ctx *Context) bool {
 	return true
 }
 
@@ -285,7 +329,7 @@ func (u UnresolvedColumnDefault) Children() []Expression {
 	return nil
 }
 
-func (u UnresolvedColumnDefault) WithChildren(children ...Expression) (Expression, error) {
+func (u UnresolvedColumnDefault) WithChildren(ctx *Context, children ...Expression) (Expression, error) {
 	if len(children) != 0 {
 		return nil, ErrInvalidChildrenNumber.New(u, len(children), 0)
 	}

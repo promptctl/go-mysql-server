@@ -30,8 +30,10 @@ import (
 	"github.com/dolthub/vitess/go/sqltypes"
 	"github.com/dolthub/vitess/go/vt/proto/query"
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 
 	sqle "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/memory"
@@ -53,13 +55,12 @@ func TestHandlerOutput(t *testing.T) {
 	dummyConn := newConn(1)
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -224,13 +225,12 @@ func TestHandlerErrors(t *testing.T) {
 	dummyConn := newConn(1)
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -243,12 +243,18 @@ func TestHandlerErrors(t *testing.T) {
 		lastRowsAffected uint64
 	}
 
-	setupCommands := []string{"CREATE TABLE `test_table` ( `id` INT NOT NULL PRIMARY KEY, `v` INT );"}
+	setupCommands := []string{
+		"CREATE TABLE `test_table` ( `id` INT NOT NULL PRIMARY KEY, `v` INT );",
+		"SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
+		"CREATE TABLE t (id int PRIMARY KEY, req int NOT NULL, chk int NOT NULL, CONSTRAINT chk_pos CHECK (chk > 0))",
+		"INSERT INTO t VALUES (1, 1, 1)",
+	}
 
 	tests := []struct {
 		name              string
 		query             string
 		expectedErrorCode int
+		expectedSQLState  string
 	}{
 		{
 			name:              "insert with nonexistent field name",
@@ -270,6 +276,56 @@ func TestHandlerErrors(t *testing.T) {
 			query:             "USE does_not_exist_db;",
 			expectedErrorCode: mysql.ERBadDb,
 		},
+		// https://github.com/dolthub/dolt/issues/12665
+		{
+			name:              "missing default on NOT NULL column",
+			query:             "INSERT INTO t (id, chk) VALUES (2, 1)",
+			expectedErrorCode: mysql.ERNoDefaultForField,
+			expectedSQLState:  mysql.SSUnknownSQLState,
+		},
+		{
+			name:              "insert check constraint violated",
+			query:             "INSERT INTO t (id, req, chk) VALUES (3, 1, -1)",
+			expectedErrorCode: 3819,
+			expectedSQLState:  mysql.SSUnknownSQLState,
+		},
+		{
+			name:              "update check constraint violated",
+			query:             "UPDATE t SET chk = -1 WHERE id = 1",
+			expectedErrorCode: 3819,
+			expectedSQLState:  mysql.SSUnknownSQLState,
+		},
+		{
+			name:              "alter table check constraint violated",
+			query:             "ALTER TABLE t ADD CONSTRAINT chk_req CHECK (req > 10)",
+			expectedErrorCode: 3819,
+			expectedSQLState:  mysql.SSUnknownSQLState,
+		},
+		{
+			name:              "invalid timestamp default in CREATE TABLE",
+			query:             "CREATE TABLE ts (target timestamp NOT NULL DEFAULT '1970-01-01 00:00:00')",
+			expectedErrorCode: mysql.ERInvalidDefault,
+			expectedSQLState:  mysql.SSClientError,
+		},
+		{
+			name:              "invalid numeric enum default in CREATE TABLE",
+			query:             "CREATE TABLE e2 (e ENUM('a', 'b') DEFAULT 1)",
+			expectedErrorCode: mysql.ERInvalidDefault,
+			expectedSQLState:  mysql.SSClientError,
+		},
+		// https://github.com/dolthub/dolt/issues/12681
+		{
+			name:              "st_asgeojson with out of range options",
+			query:             "SELECT ST_AsGeoJSON(ST_GeomFromText('POINT(10 11)'), 100, -1)",
+			expectedErrorCode: mysql.ErrWrongValueForType,
+			expectedSQLState:  mysql.SSUnknownSQLState,
+		},
+		{
+			name:              "st_geomfromgeojson with out of range option",
+			query:             `SELECT ST_GeomFromGeoJSON('{"type":"Point","coordinates":[1,2]}', 5)`,
+			expectedErrorCode: mysql.ErrWrongValueForType,
+			expectedSQLState:  mysql.SSUnknownSQLState,
+		},
 	}
 
 	handler.ComInitDB(dummyConn, "test")
@@ -289,6 +345,9 @@ func TestHandlerErrors(t *testing.T) {
 			sqlErr, isSqlError := err.(*mysql.SQLError)
 			require.True(t, isSqlError)
 			require.Equal(t, test.expectedErrorCode, sqlErr.Number())
+			if test.expectedSQLState != "" {
+				require.Equal(t, test.expectedSQLState, sqlErr.SQLState())
+			}
 		})
 	}
 }
@@ -303,13 +362,12 @@ func TestHandlerComResetConnection(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 	}
@@ -333,7 +391,7 @@ func TestHandlerComResetConnection(t *testing.T) {
 	require.NoError(t, err)
 	sess, err := handler.sm.getOrCreateSession(ctx, dummyConn)
 	require.NoError(t, err)
-	_, cached := sess.GetPreparedQuery(prepareData.PrepareStmt)
+	_, _, cached := sess.GetPreparedQuery(prepareData.PrepareStmt)
 	require.True(t, cached)
 	err = handler.ComQuery(context.Background(), dummyConn, "SET @userVar = 42;", func(res *sqltypes.Result, more bool) error {
 		return nil
@@ -351,7 +409,7 @@ func TestHandlerComResetConnection(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	_, cached = ctx.Session.GetPreparedQuery(prepareData.PrepareStmt)
+	_, _, cached = ctx.Session.GetPreparedQuery(prepareData.PrepareStmt)
 	require.False(t, cached)
 	err = handler.ComQuery(context.Background(), dummyConn, "SELECT @userVar;", func(res *sqltypes.Result, more bool) error {
 		require.True(t, res.Rows[0][0].IsNull())
@@ -367,13 +425,12 @@ func TestHandlerComPrepare(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 	}
@@ -440,13 +497,12 @@ func TestHandlerComPrepareExecute(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 	}
@@ -517,13 +573,12 @@ func TestHandlerComPrepareExecuteWithPreparedDisabled(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 	}
@@ -654,6 +709,103 @@ func (tl *TestListener) QueryCompleted(success bool, duration time.Duration) {
 	}
 }
 
+// recordingTracer wraps a no-op tracer and records whether each span it starts is ended.
+type recordingTracer struct {
+	trace.Tracer
+	mu    sync.Mutex
+	spans []*recordingSpan
+}
+
+type recordingSpan struct {
+	trace.Span
+	name  string
+	ended bool
+}
+
+func (t *recordingTracer) Start(ctx context.Context, spanName string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	ctx, span := t.Tracer.Start(ctx, spanName, opts...)
+	rs := &recordingSpan{Span: span, name: spanName}
+	t.mu.Lock()
+	t.spans = append(t.spans, rs)
+	t.mu.Unlock()
+	return ctx, rs
+}
+
+func (s *recordingSpan) End(options ...trace.SpanEndOption) {
+	s.ended = true
+	s.Span.End(options...)
+}
+
+// querySpans returns the number of "query" spans started and how many of them were not ended. This includes both
+// the root span and the span from observeQuery.
+func (t *recordingTracer) querySpans() (started, unended int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, s := range t.spans {
+		if s.name == "query" {
+			started++
+			if !s.ended {
+				unended++
+			}
+		}
+	}
+	return started, unended
+}
+
+// TestHandlerEndsRootSpan asserts that doQuery, which starts the root span for a query, ends it, including when the
+// query fails before an iterator is ever built, and that other handler entry points do not leak "query" spans.
+func TestHandlerEndsRootSpan(t *testing.T) {
+	e, pro := setupMemDB(require.New(t))
+	tracer := &recordingTracer{Tracer: sql.NoopTracer}
+	handler := &Handler{
+		e: e,
+		sm: newTestSessionManager(e,
+			sql.NewContext,
+			testSessionBuilder(e, pro),
+			tracer,
+			pro.Database,
+			e.MemoryManager,
+			"foo",
+		),
+	}
+	cb := func(res *sqltypes.Result, more bool) error {
+		return nil
+	}
+
+	conn := newConn(1)
+	handler.NewConnection(conn)
+	require.NoError(t, handler.sm.SetDB(context.Background(), conn, "test"))
+
+	for _, query := range []string{
+		"SELECT 1",
+		"SELECT * FROM test",
+		"INSERT INTO test VALUES (100)",
+	} {
+		tracer.spans = nil
+		require.NoError(t, handler.ComQuery(context.Background(), conn, query, cb), query)
+		started, unended := tracer.querySpans()
+		require.Equal(t, 2, started, query)
+		require.Equal(t, 0, unended, query)
+	}
+
+	for _, query := range []string{
+		"select bad_col from bad_table with illegal syntax",
+		"SELECT * FROM no_such_table",
+	} {
+		tracer.spans = nil
+		require.Error(t, handler.ComQuery(context.Background(), conn, query, cb), query)
+		started, unended := tracer.querySpans()
+		require.Equal(t, 2, started, query)
+		require.Equal(t, 0, unended, query)
+	}
+
+	tracer.spans = nil
+	_, err := handler.ComPrepare(context.Background(), conn, "SELECT * FROM test WHERE c1 = ?", &mysql.PrepareData{ParamsCount: 1})
+	require.NoError(t, err)
+	_, unended := tracer.querySpans()
+	require.Equal(t, 0, unended)
+}
+
 func TestServerEventListener(t *testing.T) {
 	require := require.New(t)
 	e, pro := setupMemDB(require)
@@ -662,15 +814,14 @@ func TestServerEventListener(t *testing.T) {
 	listener := &TestListener{}
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
 			func(ctx context.Context, conn *mysql.Conn, addr string) (sql.Session, error) {
-				return sql.NewBaseSessionWithClientServer(addr, sql.Client{Capabilities: conn.Capabilities}, conn.ConnectionID), nil
+				return sql.NewBaseSessionWithClientServerWithVariables(addr, sql.Client{Capabilities: conn.Capabilities}, conn.ConnectionID, e.Variables()), nil
 			},
 			sql.NoopTracer,
 			dbFunc,
 			e.MemoryManager,
-			e.ProcessList,
 			"foo",
 		),
 		sel: listener,
@@ -734,7 +885,9 @@ func TestServerEventListener(t *testing.T) {
 
 	sess, err := handler.sm.getOrCreateSession(context.Background(), conn3)
 	require.NoError(err)
-	require.NotNil(sess.GetPreparedQuery(query))
+	preparedStmt, _, ok := sess.GetPreparedQuery(query)
+	require.True(ok)
+	require.NotNil(preparedStmt)
 
 	handler.ConnectionClosed(conn3)
 }
@@ -746,15 +899,14 @@ func TestHandlerKill(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
 			func(ctx context.Context, conn *mysql.Conn, addr string) (sql.Session, error) {
-				return sql.NewBaseSessionWithClientServer(addr, sql.Client{Capabilities: conn.Capabilities}, conn.ConnectionID), nil
+				return sql.NewBaseSessionWithClientServerWithVariables(addr, sql.Client{Capabilities: conn.Capabilities}, conn.ConnectionID, e.Variables()), nil
 			},
 			sql.NoopTracer,
 			dbFunc,
 			e.MemoryManager,
-			e.ProcessList,
 			"foo",
 		),
 	}
@@ -806,15 +958,14 @@ func TestHandlerKillQuery(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
 			func(ctx context.Context, conn *mysql.Conn, addr string) (sql.Session, error) {
-				return sql.NewBaseSessionWithClientServer(addr, sql.Client{Capabilities: conn.Capabilities}, conn.ConnectionID), nil
+				return sql.NewBaseSessionWithClientServerWithVariables(addr, sql.Client{Capabilities: conn.Capabilities}, conn.ConnectionID, e.Variables()), nil
 			},
 			sql.NoopTracer,
 			dbFunc,
 			e.MemoryManager,
-			e.ProcessList,
 			"foo",
 		),
 	}
@@ -1000,8 +1151,8 @@ func TestSchemaToFields(t *testing.T) {
 		{Name: "int64", OrgName: "int64", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_INT64, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 20, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 
 		// Floating Point and Decimal Types
-		{Name: "float32", OrgName: "float32", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_FLOAT32, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 12, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
-		{Name: "float64", OrgName: "float64", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_FLOAT64, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 22, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
+		{Name: "float32", OrgName: "float32", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_FLOAT32, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 12, Decimals: 31, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
+		{Name: "float64", OrgName: "float64", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_FLOAT64, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 22, Decimals: 31, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 		{Name: "decimal10_0", OrgName: "decimal10_0", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_DECIMAL, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 11, Decimals: 0, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 		{Name: "decimal60_30", OrgName: "decimal60_30", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_DECIMAL, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 62, Decimals: 30, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 
@@ -1010,7 +1161,7 @@ func TestSchemaToFields(t *testing.T) {
 		{Name: "varbinary12345", OrgName: "varbinary12345", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_VARBINARY, Charset: mysql.CharacterSetBinary, ColumnLength: 12345, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 		{Name: "binary123", OrgName: "binary123", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_BINARY, Charset: mysql.CharacterSetBinary, ColumnLength: 123, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 		{Name: "char123", OrgName: "char123", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_CHAR, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 123 * 4, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
-		{Name: "bit12", OrgName: "bit12", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_BIT, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 12, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
+		{Name: "bit12", OrgName: "bit12", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_BIT, Charset: mysql.CharacterSetBinary, ColumnLength: 12, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
 
 		// Dates
 		{Name: "datetime", OrgName: "datetime", Table: "table1", OrgTable: "table1", Database: "db1", Type: query.Type_DATETIME, Charset: uint32(sql.CharacterSet_utf8mb4), ColumnLength: 26, Flags: uint32(query.MySqlFlag_NOT_NULL_FLAG)},
@@ -1031,13 +1182,12 @@ func TestSchemaToFields(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -1061,11 +1211,9 @@ func TestSchemaToFields(t *testing.T) {
 // metadata for TEXT types, including honoring the character_set_results session variable. This is tested
 // here, instead of in string type unit tests, because of the dependency on system variables being loaded.
 func TestHandlerMaxTextResponseBytes(t *testing.T) {
-	session := sql.NewBaseSession()
-	ctx := sql.NewContext(
-		context.Background(),
-		sql.WithSession(session),
-	)
+	vars := variables.NewEngineVariables()
+	session := sql.NewBaseSessionWithVariables(vars)
+	ctx := sql.NewContextWithVariables(context.Background(), vars, sql.WithSession(session))
 
 	tinyTextUtf8mb4 := types.MustCreateString(sqltypes.Text, types.TinyTextBlobMax, sql.Collation_Default)
 	textUtf8mb4 := types.MustCreateString(sqltypes.Text, types.TextBlobMax, sql.Collation_Default)
@@ -1113,26 +1261,24 @@ func TestHandlerTimeout(t *testing.T) {
 
 	timeOutHandler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo"),
 		readTimeout: 1 * time.Second,
 	}
 
 	noTimeOutHandler := &Handler{
 		e: e2,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e2,
 			sql.NewContext,
-			testSessionBuilder(pro2),
+			testSessionBuilder(e2, pro2),
 			sql.NoopTracer,
 			dbFunc2,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo"),
 	}
 	require.Equal(1*time.Second, timeOutHandler.readTimeout)
@@ -1181,20 +1327,22 @@ func TestOkClosedConnection(t *testing.T) {
 
 	h := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 	}
 	c := newConn(1)
 	h.NewConnection(c)
 
-	q := fmt.Sprintf("SELECT SLEEP(%d)", (tcpCheckerSleepDuration * 4 / time.Second))
+	// The connection has no read buffer, so the connection watcher started by
+	// the query handler can't peek it and is a no-op: a long-running query must
+	// still complete normally rather than being spuriously cancelled.
+	q := "SELECT SLEEP(1)"
 	h.ComInitDB(c, "test")
 	err = h.ComQuery(context.Background(), c, q, func(res *sqltypes.Result, more bool) error {
 		return nil
@@ -1214,18 +1362,24 @@ func TestHandlerFoundRowsCapabilities(t *testing.T) {
 	// Setup the handler
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 	}
 
 	handler.NewConnection(dummyConn)
+	handler.ComInitDB(dummyConn, "test")
+	for _, query := range []string{
+		"CREATE TABLE join_test (c1 INT PRIMARY KEY)",
+		"INSERT INTO join_test VALUES (1), (2), (3)",
+	} {
+		require.NoError(t, handler.ComQuery(context.Background(), dummyConn, query, func(*sqltypes.Result, bool) error { return nil }))
+	}
 
 	tests := []struct {
 		name                 string
@@ -1240,6 +1394,13 @@ func TestHandlerFoundRowsCapabilities(t *testing.T) {
 			conn:                 dummyConn,
 			query:                "UPDATE test set c1 = c1 where c1 < 10",
 			expectedRowsAffected: uint64(10),
+		},
+		{
+			name:                 "Joined update should count unchanged matched rows",
+			handler:              handler,
+			conn:                 dummyConn,
+			query:                "UPDATE join_test AS t JOIN join_test AS u ON t.c1 = u.c1 SET t.c1 = t.c1",
+			expectedRowsAffected: uint64(3),
 		},
 		{
 			name:                 "INSERT ON UPDATE returns +1 for every row that already exists",
@@ -1279,13 +1440,263 @@ func TestHandlerFoundRowsCapabilities(t *testing.T) {
 	}
 }
 
+// TestHandlerCountMatchedRowsOnUpdate test the various update row count modes.
+func TestHandlerCountMatchedRowsOnUpdate(t *testing.T) {
+	for _, mode := range []struct {
+		name                     string
+		countMatchedRowsOnUpdate bool
+		clientFoundRows          bool
+		unchangedCount           uint64
+		changedDuplicateCount    uint64
+	}{
+		{name: "MySQL default", unchangedCount: 0, changedDuplicateCount: 2},
+		{name: "MySQL CLIENT_FOUND_ROWS", clientFoundRows: true, unchangedCount: 1, changedDuplicateCount: 2},
+		{name: "PostgreSQL policy", countMatchedRowsOnUpdate: true, unchangedCount: 1, changedDuplicateCount: 1},
+		{name: "PostgreSQL policy overrides CLIENT_FOUND_ROWS", countMatchedRowsOnUpdate: true, clientFoundRows: true, unchangedCount: 1, changedDuplicateCount: 1},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			e, pro := setupMemDBWithOverrides(require.New(t), sql.EngineOverrides{CountMatchedRowsOnUpdate: mode.countMatchedRowsOnUpdate})
+			conn := newConn(1)
+			if mode.clientFoundRows {
+				conn.Capabilities = mysql.CapabilityClientFoundRows
+			}
+			handler := &Handler{
+				e: e,
+				sm: newTestSessionManager(e, sql.NewContext, testSessionBuilder(e, pro), sql.NoopTracer, pro.Database,
+					sql.NewMemoryManager(nil), "foo"),
+			}
+			handler.NewConnection(conn)
+			handler.ComInitDB(conn, "test")
+
+			for _, query := range []string{
+				"CREATE TABLE count_test (id INT PRIMARY KEY, v INT)",
+				"INSERT INTO count_test VALUES (1, 10), (2, 20), (3, 30)",
+			} {
+				require.NoError(t, handler.ComQuery(context.Background(), conn, query, func(*sqltypes.Result, bool) error { return nil }))
+			}
+
+			for _, test := range []struct {
+				query string
+				want  uint64
+			}{
+				{query: "UPDATE count_test SET v = v WHERE id = 1", want: mode.unchangedCount},
+				{query: "UPDATE count_test AS t JOIN count_test AS u ON t.id = u.id SET t.v = t.v", want: 3 * mode.unchangedCount},
+				{query: "UPDATE count_test SET v = CASE WHEN id = 1 THEN v ELSE v + 1 END WHERE id IN (1, 2)", want: 1 + mode.unchangedCount},
+				{query: "INSERT INTO count_test VALUES (1, 10) ON DUPLICATE KEY UPDATE v = VALUES(v)", want: mode.unchangedCount},
+				{query: "INSERT INTO count_test VALUES (1, 11) ON DUPLICATE KEY UPDATE v = VALUES(v)", want: mode.changedDuplicateCount},
+				{query: "INSERT INTO count_test VALUES (4, 40)", want: 1},
+				{query: "INSERT INTO count_test VALUES (1, 11), (2, 22), (5, 50) ON DUPLICATE KEY UPDATE v = VALUES(v)", want: mode.unchangedCount + mode.changedDuplicateCount + 1},
+			} {
+				var got uint64
+				err := handler.ComQuery(context.Background(), conn, test.query, func(res *sqltypes.Result, more bool) error {
+					got = uint64(res.RowsAffected)
+					return nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, test.want, got, test.query)
+			}
+		})
+	}
+}
+
+// TestHandlerFailedAutocommitStatementEndsTransaction checks that a write that fails in autocommit mode ends its
+// transaction, so the session's next statement sees what other sessions committed in the meantime.
+func TestHandlerFailedAutocommitStatementEndsTransaction(t *testing.T) {
+	for _, failingWrite := range []string{
+		"INSERT INTO documents VALUES ('doc-a', 'alice-tenant')",
+		"INSERT INTO documents VALUES ('doc-z', 'zed-tenant'), ('doc-a', 'alice-tenant')",
+		"UPDATE documents SET id = 'doc-a' WHERE id = 'doc-z'",
+	} {
+		t.Run(failingWrite, func(t *testing.T) {
+			e, pro := setupMemDB(require.New(t))
+			handler := &Handler{
+				e: e,
+				sm: newTestSessionManager(e, sql.NewContext, testSessionBuilder(e, pro), sql.NoopTracer, pro.Database,
+					sql.NewMemoryManager(nil), "foo"),
+			}
+			ignoreResult := func(*sqltypes.Result, bool) error { return nil }
+			countDocuments := func(conn *mysql.Conn) int64 {
+				var count int64
+				err := handler.ComQuery(context.Background(), conn, "SELECT COUNT(*) FROM documents", func(res *sqltypes.Result, more bool) error {
+					var err error
+					count, err = strconv.ParseInt(res.Rows[0][0].ToString(), 10, 64)
+					return err
+				})
+				require.NoError(t, err)
+				return count
+			}
+
+			writer := newConn(1)
+			handler.NewConnection(writer)
+			require.NoError(t, handler.ComInitDB(writer, "test"))
+			require.NoError(t, handler.ComQuery(context.Background(), writer, "CREATE TABLE documents (id VARCHAR(128) PRIMARY KEY, tenant VARCHAR(128))", ignoreResult))
+			require.NoError(t, handler.ComQuery(context.Background(), writer, "INSERT INTO documents VALUES ('doc-a', 'alice-tenant')", ignoreResult))
+
+			reader := newConn(2)
+			handler.NewConnection(reader)
+			require.NoError(t, handler.ComInitDB(reader, "test"))
+			if strings.HasPrefix(failingWrite, "UPDATE") {
+				require.NoError(t, handler.ComQuery(context.Background(), writer, "INSERT INTO documents VALUES ('doc-z', 'zed-tenant')", ignoreResult))
+			}
+			before := countDocuments(reader)
+
+			err := handler.ComQuery(context.Background(), reader, failingWrite, ignoreResult)
+			require.ErrorContains(t, err, "duplicate primary key")
+			require.Nil(t, handler.sm.GetSession(reader).GetTransaction())
+
+			require.NoError(t, handler.ComQuery(context.Background(), writer, "INSERT INTO documents VALUES ('doc-b', 'bob-tenant')", ignoreResult))
+
+			require.Equal(t, before+1, countDocuments(reader))
+			require.Equal(t, before+1, countDocuments(reader))
+		})
+	}
+}
+
+// TestHandlerFailedStatementKeepsExplicitTransaction checks that a write that fails inside an explicit transaction
+// leaves that transaction open, along with the writes it made before the failure.
+func TestHandlerFailedStatementKeepsExplicitTransaction(t *testing.T) {
+	e, pro := setupMemDB(require.New(t))
+	handler := &Handler{
+		e: e,
+		sm: newTestSessionManager(e, sql.NewContext, testSessionBuilder(e, pro), sql.NoopTracer, pro.Database,
+			sql.NewMemoryManager(nil), "foo"),
+	}
+	ignoreResult := func(*sqltypes.Result, bool) error { return nil }
+	documentIds := func(conn *mysql.Conn) []string {
+		var ids []string
+		err := handler.ComQuery(context.Background(), conn, "SELECT id FROM documents ORDER BY id", func(res *sqltypes.Result, more bool) error {
+			for _, row := range res.Rows {
+				ids = append(ids, row[0].ToString())
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		return ids
+	}
+
+	writer := newConn(1)
+	handler.NewConnection(writer)
+	require.NoError(t, handler.ComInitDB(writer, "test"))
+	require.NoError(t, handler.ComQuery(context.Background(), writer, "CREATE TABLE documents (id VARCHAR(128) PRIMARY KEY)", ignoreResult))
+	require.NoError(t, handler.ComQuery(context.Background(), writer, "INSERT INTO documents VALUES ('doc-a')", ignoreResult))
+
+	txConn := newConn(2)
+	handler.NewConnection(txConn)
+	require.NoError(t, handler.ComInitDB(txConn, "test"))
+	require.NoError(t, handler.ComQuery(context.Background(), txConn, "START TRANSACTION", ignoreResult))
+	require.NoError(t, handler.ComQuery(context.Background(), txConn, "INSERT INTO documents VALUES ('doc-c')", ignoreResult))
+	explicitTx := handler.sm.GetSession(txConn).GetTransaction()
+	require.NotNil(t, explicitTx)
+	require.ErrorContains(t, handler.ComQuery(context.Background(), txConn, "INSERT INTO documents VALUES ('doc-a')", ignoreResult), "duplicate primary key")
+	require.Same(t, explicitTx, handler.sm.GetSession(txConn).GetTransaction())
+
+	require.Equal(t, []string{"doc-a"}, documentIds(writer))
+	require.Equal(t, []string{"doc-a", "doc-c"}, documentIds(txConn))
+	require.NoError(t, handler.ComQuery(context.Background(), txConn, "COMMIT", ignoreResult))
+	require.Equal(t, []string{"doc-a", "doc-c"}, documentIds(writer))
+}
+
+// scriptedRowIter returns |rows| and then |nextErr| from Next, and |closeErr| from Close.
+type scriptedRowIter struct {
+	rows     []sql.Row
+	nextErr  error
+	closeErr error
+	closed   bool
+}
+
+func (i *scriptedRowIter) Next(*sql.Context) (sql.Row, error) {
+	if len(i.rows) == 0 {
+		return nil, i.nextErr
+	}
+	row := i.rows[0]
+	i.rows = i.rows[1:]
+	return row, nil
+}
+
+func (i *scriptedRowIter) Close(*sql.Context) error {
+	i.closed = true
+	return i.closeErr
+}
+
+func TestResultForOkAndEmptyIterCloseAndReportErrors(t *testing.T) {
+	okRow := sql.NewRow(types.NewOkResult(1))
+	nextErr := fmt.Errorf("next failed")
+	closeErr := fmt.Errorf("close failed")
+	resultFuncs := map[string]struct {
+		read      func(*sql.Context, sql.RowIter) (*sqltypes.Result, error)
+		firstRows []sql.Row
+	}{
+		"ok": {
+			read:      resultForOkIter,
+			firstRows: []sql.Row{okRow},
+		},
+		"empty": {
+			read: func(ctx *sql.Context, iter sql.RowIter) (*sqltypes.Result, error) {
+				return resultForEmptyIter(ctx, iter, nil)
+			},
+		},
+	}
+	for name, resultFunc := range resultFuncs {
+		t.Run(name, func(t *testing.T) {
+			ctx := sql.NewEmptyContext()
+			for _, test := range []struct {
+				name    string
+				iter    *scriptedRowIter
+				wantErr string
+			}{
+				{
+					name: "success",
+					iter: &scriptedRowIter{rows: resultFunc.firstRows, nextErr: io.EOF},
+				},
+				{
+					name:    "error on first read",
+					iter:    &scriptedRowIter{nextErr: nextErr, closeErr: closeErr},
+					wantErr: nextErr.Error(),
+				},
+				{
+					name:    "error after expected rows",
+					iter:    &scriptedRowIter{rows: resultFunc.firstRows, nextErr: nextErr, closeErr: closeErr},
+					wantErr: nextErr.Error(),
+				},
+				{
+					name:    "extra row",
+					iter:    &scriptedRowIter{rows: append(append([]sql.Row{}, resultFunc.firstRows...), okRow), nextErr: io.EOF},
+					wantErr: "result schema iterator returned more than",
+				},
+				{
+					name:    "close error",
+					iter:    &scriptedRowIter{rows: resultFunc.firstRows, nextErr: io.EOF, closeErr: closeErr},
+					wantErr: closeErr.Error(),
+				},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					result, err := resultFunc.read(ctx, test.iter)
+					require.True(t, test.iter.closed)
+					if test.wantErr == "" {
+						require.NoError(t, err)
+						require.NotNil(t, result)
+					} else {
+						require.ErrorContains(t, err, test.wantErr)
+						require.Nil(t, result)
+					}
+				})
+			}
+		})
+	}
+}
+
 func setupMemDB(require *require.Assertions) (*sqle.Engine, *memory.DbProvider) {
+	return setupMemDBWithOverrides(require, sql.EngineOverrides{})
+}
+
+// setupMemDBWithOverrides creates the handler test database with an engine policy.
+func setupMemDBWithOverrides(require *require.Assertions, overrides sql.EngineOverrides) (*sqle.Engine, *memory.DbProvider) {
 	db := memory.NewDatabase("test")
 	pro := memory.NewDBProvider(db)
-	e := sqle.NewDefault(pro)
+	e := sqle.New(analyzer.NewBuilder(pro).AddOverrides(overrides).Build(), nil)
 	ctx := sql.NewContext(context.Background(), sql.WithSession(memory.NewSession(sql.NewBaseSession(), pro)))
 
-	tableTest := memory.NewTable(db, "test", sql.NewPrimaryKeySchema(sql.Schema{{Name: "c1", Type: types.Int32, Source: "test"}}), nil)
+	tableTest := memory.NewTable(ctx, db, "test", sql.NewPrimaryKeySchema(sql.Schema{{Name: "c1", Type: types.Int32, Source: "test"}}), nil)
 
 	for i := 0; i < 1010; i++ {
 		require.NoError(tableTest.Insert(
@@ -1344,15 +1755,22 @@ func okTestServer(t *testing.T, ready chan struct{}, port string) {
 
 // This session builder is used as dummy mysql Conn is not complete and
 // causes panic when accessing remote address.
-func testSessionBuilder(pro *memory.DbProvider) func(ctx context.Context, c *mysql.Conn, addr string) (sql.Session, error) {
+func testSessionBuilder(e *sqle.Engine, pro *memory.DbProvider) func(ctx context.Context, c *mysql.Conn, addr string) (sql.Session, error) {
 	return func(ctx context.Context, c *mysql.Conn, addr string) (sql.Session, error) {
-		base := sql.NewBaseSessionWithClientServer(addr, sql.Client{Address: "127.0.0.1:34567", User: c.User, Capabilities: c.Capabilities}, c.ConnectionID)
+		base := sql.NewBaseSessionWithClientServerWithVariables(addr, sql.Client{Address: "127.0.0.1:34567", User: c.User, Capabilities: c.Capabilities}, c.ConnectionID, e.Variables())
 		return memory.NewSession(base, pro), nil
 	}
 }
 
+func newTestSessionManager(e *sqle.Engine, factory sql.ContextFactory, builder SessionBuilder, tracer trace.Tracer, getDB func(*sql.Context, string) (sql.Database, error), memory *sql.MemoryManager, addr string) *SessionManager {
+	sm := NewSessionManagerWithVariables(factory, builder, tracer, getDB, memory, e.ProcessList, addr, e.Variables())
+	sm.engine = e
+	return sm
+}
+
 type mockConn struct {
 	net.Conn
+	addr   net.Addr
 	closed bool
 }
 
@@ -1362,6 +1780,9 @@ func (c *mockConn) Close() error {
 }
 
 func (c *mockConn) RemoteAddr() net.Addr {
+	if c.addr != nil {
+		return c.addr
+	}
 	return mockAddr{}
 }
 
@@ -1388,12 +1809,12 @@ func dummyCb(_ *sqltypes.Result, _ bool) error {
 
 const waitTimeout = 500 * time.Millisecond
 
-func checkGlobalStatVar(t *testing.T, name string, expected any) {
+func checkGlobalStatVar(t *testing.T, e *sqle.Engine, name string, expected any) {
 	start := time.Now()
 	var globalVal interface{}
 	var ok bool
 	for time.Now().Sub(start) < waitTimeout {
-		_, globalVal, ok = sql.StatusVariables.GetGlobal(name)
+		_, globalVal, ok = e.Variables().Status.GetGlobal(name)
 		require.True(t, ok)
 		if globalVal == expected {
 			return
@@ -1418,19 +1839,17 @@ func checkSessionStatVar(t *testing.T, sess sql.Session, name string, expected u
 
 func TestStatusVariableQuestions(t *testing.T) {
 	t.Skipf("seems to flake quite a bit")
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -1440,9 +1859,9 @@ func TestStatusVariableQuestions(t *testing.T) {
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
-	sess1 := handler.sm.sessions[1]
+	sess1 := handler.sm.sessions[1].session
 
-	checkGlobalStatVar(t, "Questions", uint64(0))
+	checkGlobalStatVar(t, e, "Questions", uint64(0))
 	checkSessionStatVar(t, sess1, "Questions", uint64(0))
 
 	// Call ComQuery 5 times
@@ -1451,14 +1870,14 @@ func TestStatusVariableQuestions(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	checkGlobalStatVar(t, "Questions", uint64(5))
+	checkGlobalStatVar(t, e, "Questions", uint64(5))
 	checkSessionStatVar(t, sess1, "Questions", uint64(5))
 
 	conn2 := newConn(2)
 	handler.NewConnection(conn2)
 	err = handler.ComInitDB(conn2, "test")
 	require.NoError(t, err)
-	sess2 := handler.sm.sessions[2]
+	sess2 := handler.sm.sessions[2].session
 
 	// Get 5 syntax errors
 	for i := 0; i < 5; i++ {
@@ -1466,7 +1885,7 @@ func TestStatusVariableQuestions(t *testing.T) {
 		require.Error(t, err)
 	}
 
-	checkGlobalStatVar(t, "Questions", uint64(10))
+	checkGlobalStatVar(t, e, "Questions", uint64(10))
 	checkSessionStatVar(t, sess1, "Questions", uint64(5))
 	checkSessionStatVar(t, sess2, "Questions", uint64(5))
 
@@ -1474,19 +1893,19 @@ func TestStatusVariableQuestions(t *testing.T) {
 	handler.NewConnection(conn3)
 	err = handler.ComInitDB(conn3, "test")
 	require.NoError(t, err)
-	sess3 := handler.sm.sessions[3]
+	sess3 := handler.sm.sessions[3].session
 
 	err = handler.ComQuery(context.Background(), conn3, "create procedure p() begin select 1; select 2; select 3; end", dummyCb)
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Questions", uint64(11))
+	checkGlobalStatVar(t, e, "Questions", uint64(11))
 	checkSessionStatVar(t, sess3, "Questions", uint64(1))
 
 	// Calling stored procedure with multiple queries only increment Questions once.
 	err = handler.ComQuery(context.Background(), conn3, "call p()", dummyCb)
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Questions", uint64(12))
+	checkGlobalStatVar(t, e, "Questions", uint64(12))
 	checkSessionStatVar(t, sess1, "Questions", uint64(5))
 	checkSessionStatVar(t, sess2, "Questions", uint64(5))
 	checkSessionStatVar(t, sess3, "Questions", uint64(2))
@@ -1495,7 +1914,7 @@ func TestStatusVariableQuestions(t *testing.T) {
 	handler.NewConnection(conn4)
 	err = handler.ComInitDB(conn4, "test")
 	require.NoError(t, err)
-	sess4 := handler.sm.sessions[4]
+	sess4 := handler.sm.sessions[4].session
 
 	// TODO: implement and test that ComPing does not increment Questions
 	// TODO: implement and test that ComStatistics does not increment Questions
@@ -1517,129 +1936,123 @@ func TestStatusVariableQuestions(t *testing.T) {
 	_, err = handler.ComPrepare(context.Background(), conn4, prepare.PrepareStmt, samplePrepareData)
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Questions", uint64(12))
+	checkGlobalStatVar(t, e, "Questions", uint64(12))
 	checkSessionStatVar(t, sess4, "Questions", uint64(0))
 
 	// Execute does increment Questions
 	err = handler.ComStmtExecute(context.Background(), conn4, prepare, func(*sqltypes.Result) error { return nil })
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Questions", uint64(13))
+	checkGlobalStatVar(t, e, "Questions", uint64(13))
 	checkSessionStatVar(t, sess4, "Questions", uint64(1))
 }
 
 func TestStatusVariableAbortedConnects(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
 	}
 
-	checkGlobalStatVar(t, "Aborted_connects", uint64(0))
+	checkGlobalStatVar(t, e, "Aborted_connects", uint64(0))
 	conn1 := newConn(1)
 	handler.NewConnection(conn1)
 	err := handler.ConnectionAborted(conn1, "test")
 	require.NoError(t, err)
-	checkGlobalStatVar(t, "Aborted_connects", uint64(1))
+	checkGlobalStatVar(t, e, "Aborted_connects", uint64(1))
 }
 
 func TestStatusVariableMaxUsedConnections(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
 	}
 
-	checkGlobalStatVar(t, "Max_used_connections", uint64(0))
-	checkGlobalStatVar(t, "Max_used_connections_time", uint64(0))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(0))
+	checkGlobalStatVar(t, e, "Max_used_connections_time", "")
 
 	conn1 := newConn(1)
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Max_used_connections", uint64(1))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(1))
 
 	conn2 := newConn(2)
 	handler.NewConnection(conn2)
 	err = handler.ComInitDB(conn2, "test")
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Max_used_connections", uint64(2))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(2))
 
 	conn3 := newConn(3)
 	handler.NewConnection(conn3)
 	err = handler.ComInitDB(conn3, "test")
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Max_used_connections", uint64(3))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(3))
 
 	conn3.Close()
-	checkGlobalStatVar(t, "Max_used_connections", uint64(3))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(3))
 	conn2.Close()
-	checkGlobalStatVar(t, "Max_used_connections", uint64(3))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(3))
 	conn1.Close()
-	checkGlobalStatVar(t, "Max_used_connections", uint64(3))
+	checkGlobalStatVar(t, e, "Max_used_connections", uint64(3))
 }
 
 func TestStatusVariableThreadsConnected(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
 	}
 
-	checkGlobalStatVar(t, "Threads_connected", uint64(0))
-	checkGlobalStatVar(t, "Connections", uint64(0))
+	checkGlobalStatVar(t, e, "Threads_connected", uint64(0))
+	checkGlobalStatVar(t, e, "Connections", uint64(0))
 
 	conn1 := newConn(1)
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
 
-	checkGlobalStatVar(t, "Threads_connected", uint64(1))
-	checkGlobalStatVar(t, "Connections", uint64(1))
+	checkGlobalStatVar(t, e, "Threads_connected", uint64(1))
+	checkGlobalStatVar(t, e, "Connections", uint64(1))
 
 	handler.sm.RemoveConn(conn1)
 
-	checkGlobalStatVar(t, "Threads_connected", uint64(0))
-	checkGlobalStatVar(t, "Connections", uint64(1))
+	checkGlobalStatVar(t, e, "Threads_connected", uint64(0))
+	checkGlobalStatVar(t, e, "Connections", uint64(1))
 
 	conns := make([]*mysql.Conn, 10)
 	for i := 0; i < 10; i++ {
@@ -1649,39 +2062,37 @@ func TestStatusVariableThreadsConnected(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	checkGlobalStatVar(t, "Threads_connected", uint64(10))
-	checkGlobalStatVar(t, "Connections", uint64(11))
+	checkGlobalStatVar(t, e, "Threads_connected", uint64(10))
+	checkGlobalStatVar(t, e, "Connections", uint64(11))
 
 	for i := 0; i < 10; i++ {
 		handler.sm.RemoveConn(conns[i])
-		checkGlobalStatVar(t, "Threads_connected", uint64(10-i-1))
+		checkGlobalStatVar(t, e, "Threads_connected", uint64(10-i-1))
 	}
 
-	checkGlobalStatVar(t, "Threads_connected", uint64(0))
-	checkGlobalStatVar(t, "Connections", uint64(11))
+	checkGlobalStatVar(t, e, "Threads_connected", uint64(0))
+	checkGlobalStatVar(t, e, "Connections", uint64(11))
 }
 
 func TestStatusVariableThreadsRunning(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
 	}
 
-	checkGlobalStatVar(t, "Threads_running", uint64(0))
-	checkGlobalStatVar(t, "Connections", uint64(0))
+	checkGlobalStatVar(t, e, "Threads_running", uint64(0))
+	checkGlobalStatVar(t, e, "Connections", uint64(0))
 
 	conn1 := newConn(1)
 	handler.NewConnection(conn1)
@@ -1700,12 +2111,12 @@ func TestStatusVariableThreadsRunning(t *testing.T) {
 		handler.ComQuery(context.Background(), conn1, "select sleep(1)", dummyCb)
 	}()
 
-	checkGlobalStatVar(t, "Threads_running", uint64(1))
-	checkGlobalStatVar(t, "Connections", uint64(2))
+	checkGlobalStatVar(t, e, "Threads_running", uint64(1))
+	checkGlobalStatVar(t, e, "Connections", uint64(2))
 
 	wg.Wait()
-	checkGlobalStatVar(t, "Threads_running", uint64(0))
-	checkGlobalStatVar(t, "Connections", uint64(2))
+	checkGlobalStatVar(t, e, "Threads_running", uint64(0))
+	checkGlobalStatVar(t, e, "Connections", uint64(2))
 
 	wg.Add(2)
 	go func() {
@@ -1717,28 +2128,26 @@ func TestStatusVariableThreadsRunning(t *testing.T) {
 		handler.ComQuery(context.Background(), conn2, "select sleep(1)", dummyCb)
 	}()
 
-	checkGlobalStatVar(t, "Threads_running", uint64(2))
-	checkGlobalStatVar(t, "Connections", uint64(2))
+	checkGlobalStatVar(t, e, "Threads_running", uint64(2))
+	checkGlobalStatVar(t, e, "Connections", uint64(2))
 
 	wg.Wait()
-	checkGlobalStatVar(t, "Threads_running", uint64(0))
-	checkGlobalStatVar(t, "Connections", uint64(2))
+	checkGlobalStatVar(t, e, "Threads_running", uint64(0))
+	checkGlobalStatVar(t, e, "Connections", uint64(2))
 }
 
 func TestStatusVariableComSelect(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -1748,15 +2157,15 @@ func TestStatusVariableComSelect(t *testing.T) {
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
-	sess1 := handler.sm.sessions[1]
+	sess1 := handler.sm.sessions[1].session
 
 	conn2 := newConn(2)
 	handler.NewConnection(conn2)
 	err = handler.ComInitDB(conn2, "test")
 	require.NoError(t, err)
-	sess2 := handler.sm.sessions[2]
+	sess2 := handler.sm.sessions[2].session
 
-	checkGlobalStatVar(t, "Com_select", uint64(0))
+	checkGlobalStatVar(t, e, "Com_select", uint64(0))
 	checkSessionStatVar(t, sess1, "Com_select", uint64(0))
 	checkSessionStatVar(t, sess2, "Com_select", uint64(0))
 
@@ -1770,25 +2179,23 @@ func TestStatusVariableComSelect(t *testing.T) {
 		handler.ComQuery(context.Background(), conn2, "select 1 from dual", dummyCb)
 	}
 
-	checkGlobalStatVar(t, "Com_select", uint64(8))
+	checkGlobalStatVar(t, e, "Com_select", uint64(8))
 	checkSessionStatVar(t, sess1, "Com_select", uint64(5))
 	checkSessionStatVar(t, sess2, "Com_select", uint64(3))
 }
 
 func TestStatusVariableComDelete(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -1798,15 +2205,15 @@ func TestStatusVariableComDelete(t *testing.T) {
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
-	sess1 := handler.sm.sessions[1]
+	sess1 := handler.sm.sessions[1].session
 
 	conn2 := newConn(2)
 	handler.NewConnection(conn2)
 	err = handler.ComInitDB(conn2, "test")
 	require.NoError(t, err)
-	sess2 := handler.sm.sessions[2]
+	sess2 := handler.sm.sessions[2].session
 
-	checkGlobalStatVar(t, "Com_delete", uint64(0))
+	checkGlobalStatVar(t, e, "Com_delete", uint64(0))
 	checkSessionStatVar(t, sess1, "Com_delete", uint64(0))
 	checkSessionStatVar(t, sess2, "Com_delete", uint64(0))
 
@@ -1820,25 +2227,23 @@ func TestStatusVariableComDelete(t *testing.T) {
 		handler.ComQuery(context.Background(), conn2, "DELETE FROM doesnotmatter", dummyCb)
 	}
 
-	checkGlobalStatVar(t, "Com_delete", uint64(8))
+	checkGlobalStatVar(t, e, "Com_delete", uint64(8))
 	checkSessionStatVar(t, sess1, "Com_delete", uint64(5))
 	checkSessionStatVar(t, sess2, "Com_delete", uint64(3))
 }
 
 func TestStatusVariableComInsert(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -1848,15 +2253,15 @@ func TestStatusVariableComInsert(t *testing.T) {
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
-	sess1 := handler.sm.sessions[1]
+	sess1 := handler.sm.sessions[1].session
 
 	conn2 := newConn(2)
 	handler.NewConnection(conn2)
 	err = handler.ComInitDB(conn2, "test")
 	require.NoError(t, err)
-	sess2 := handler.sm.sessions[2]
+	sess2 := handler.sm.sessions[2].session
 
-	checkGlobalStatVar(t, "Com_insert", uint64(0))
+	checkGlobalStatVar(t, e, "Com_insert", uint64(0))
 	checkSessionStatVar(t, sess1, "Com_insert", uint64(0))
 	checkSessionStatVar(t, sess2, "Com_insert", uint64(0))
 
@@ -1870,25 +2275,23 @@ func TestStatusVariableComInsert(t *testing.T) {
 		handler.ComQuery(context.Background(), conn2, "insert into blahblah values ()", dummyCb)
 	}
 
-	checkGlobalStatVar(t, "Com_insert", uint64(8))
+	checkGlobalStatVar(t, e, "Com_insert", uint64(8))
 	checkSessionStatVar(t, sess1, "Com_insert", uint64(5))
 	checkSessionStatVar(t, sess2, "Com_insert", uint64(3))
 }
 
 func TestStatusVariableComUpdate(t *testing.T) {
-	variables.InitStatusVariables()
 
 	e, pro := setupMemDB(require.New(t))
 	dbFunc := pro.Database
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -1898,15 +2301,15 @@ func TestStatusVariableComUpdate(t *testing.T) {
 	handler.NewConnection(conn1)
 	err := handler.ComInitDB(conn1, "test")
 	require.NoError(t, err)
-	sess1 := handler.sm.sessions[1]
+	sess1 := handler.sm.sessions[1].session
 
 	conn2 := newConn(2)
 	handler.NewConnection(conn2)
 	err = handler.ComInitDB(conn2, "test")
 	require.NoError(t, err)
-	sess2 := handler.sm.sessions[2]
+	sess2 := handler.sm.sessions[2].session
 
-	checkGlobalStatVar(t, "Com_update", uint64(0))
+	checkGlobalStatVar(t, e, "Com_update", uint64(0))
 	checkSessionStatVar(t, sess1, "Com_update", uint64(0))
 	checkSessionStatVar(t, sess2, "Com_update", uint64(0))
 
@@ -1920,7 +2323,7 @@ func TestStatusVariableComUpdate(t *testing.T) {
 		handler.ComQuery(context.Background(), conn2, "update t set i = 10", dummyCb)
 	}
 
-	checkGlobalStatVar(t, "Com_update", uint64(8))
+	checkGlobalStatVar(t, e, "Com_update", uint64(8))
 	checkSessionStatVar(t, sess1, "Com_update", uint64(5))
 	checkSessionStatVar(t, sess2, "Com_update", uint64(3))
 }
@@ -1932,13 +2335,12 @@ func TestLoggerFieldsSetup(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
@@ -2007,17 +2409,21 @@ func TestHandlerNewConnectionProcessListInteractions(t *testing.T) {
 
 	handler := &Handler{
 		e: e,
-		sm: NewSessionManager(
+		sm: newTestSessionManager(e,
 			sql.NewContext,
-			testSessionBuilder(pro),
+			testSessionBuilder(e, pro),
 			sql.NoopTracer,
 			dbFunc,
 			sql.NewMemoryManager(nil),
-			sqle.NewProcessList(),
 			"foo",
 		),
 		readTimeout: time.Second,
 	}
+
+	logger := logrus.StandardLogger()
+	oldHooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+	t.Cleanup(func() { logger.ReplaceHooks(oldHooks) })
+	logs := logtest.NewGlobal()
 
 	// Process List starts empty.
 	procs := handler.sm.processlist.Processes()
@@ -2034,6 +2440,7 @@ func TestHandlerNewConnectionProcessListInteractions(t *testing.T) {
 
 	// The connection being aborted does not effect the process list.
 	handler.ConnectionAborted(abortedConn, "")
+	require.Empty(t, logs.AllEntries())
 	procs = handler.sm.processlist.Processes()
 	assert.Len(t, procs, 1)
 
@@ -2045,10 +2452,24 @@ func TestHandlerNewConnectionProcessListInteractions(t *testing.T) {
 
 	// A new connection gets updated with the authenticated user
 	// and command Sleep when ConnectionAuthenticated is called.
+	logs.Reset()
 	authenticatedConn := newConn(2)
+	authenticatedConn.Conn = &mockConn{addr: &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 34567}}
 	handler.NewConnection(authenticatedConn)
+	require.Empty(t, logs.AllEntries())
 	authenticatedConn.User = "authenticated_user"
-	handler.ConnectionAuthenticated(authenticatedConn)
+	authenticatedConn.UserData = sql.MysqlConnectionUser{User: "sql_account", Host: "%"}
+	require.NoError(t, handler.ConnectionAuthenticated(authenticatedConn))
+	entries := logs.AllEntries()
+	require.Len(t, entries, 1)
+	assert.Equal(t, logrus.InfoLevel, entries[0].Level)
+	assert.Equal(t, "NewConnection", entries[0].Message)
+	assert.Equal(t, logrus.Fields{
+		sql.ConnectionIdLogField:       authenticatedConn.ConnectionID,
+		"DisableClientMultiStatements": false,
+		"user":                         "sql_account",
+		"clientAddress":                "2001:db8::1",
+	}, entries[0].Data)
 	procs = handler.sm.processlist.Processes()
 	if assert.Len(t, procs, 1) {
 		assert.Equal(t, "authenticated_user", procs[0].User)

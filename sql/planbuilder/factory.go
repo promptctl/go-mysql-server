@@ -15,14 +15,14 @@
 package planbuilder
 
 import (
+	"math"
 	"strings"
-
-	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/transform"
+	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
 // factory functions should apply all optimizations to an expression
@@ -34,22 +34,21 @@ import (
 // TODO: logging when optimizations triggered
 
 type factory struct {
-	ctx   *sql.Context
 	debug bool
 }
 
-func (f *factory) log(s string) {
+func (f *factory) log(ctx *sql.Context, s string) {
 	if f.debug {
-		f.ctx.GetLogger().Info(s)
+		ctx.GetLogger().Info(s)
 	}
 }
 
-func (f *factory) buildProject(p *plan.Project, subquery bool) (sql.Node, error) {
+func (f *factory) buildProject(ctx *sql.Context, p *plan.Project, subquery bool) (sql.Node, error) {
 	{
 		// todo generalize this. proj->proj with subquery expression alias
 		// references are one problem.
-		if sqa, _ := p.Child.(*plan.SubqueryAlias); sqa != nil && p.Schema().Equals(sqa.Schema()) {
-			f.log("eliminated projection")
+		if sqa, _ := p.Child.(*plan.SubqueryAlias); sqa != nil && p.Schema(ctx).Equals(sqa.Schema(ctx)) {
+			f.log(ctx, "eliminated projection")
 			return sqa, nil
 		}
 	}
@@ -63,7 +62,7 @@ func (f *factory) buildProject(p *plan.Project, subquery bool) (sql.Node, error)
 				adjGraph := make(map[sql.ColumnId]sql.Expression, 0)
 				for _, e := range p2.Projections {
 					// inner projections track/collapse alias refs
-					_, err := aliasTrackAndReplace(adjGraph, e)
+					_, err := aliasTrackAndReplace(ctx, adjGraph, e)
 					if err != nil {
 						return nil, err
 					}
@@ -72,38 +71,25 @@ func (f *factory) buildProject(p *plan.Project, subquery bool) (sql.Node, error)
 				var newP []sql.Expression
 				for _, e := range p.Projections {
 					//outer projections are the ones we want, with aliases replaced
-					newE, err := aliasTrackAndReplace(adjGraph, e)
+					newE, err := aliasTrackAndReplace(ctx, adjGraph, e)
 					if err != nil {
 						return nil, err
 					}
 					newP = append(newP, newE)
 				}
-				return plan.NewProject(newP, p2.Child), nil
+				return plan.NewProject(ctx, newP, p2.Child), nil
 			}
 		}
 	}
 	return p, nil
 }
 
-func containsSubqueryExpr(exprs []sql.Expression) bool {
-	for _, e := range exprs {
-		subqFound := transform.InspectExpr(e, func(e sql.Expression) bool {
-			_, ok := e.(*plan.Subquery)
-			return ok
-		})
-		if subqFound {
-			return true
-		}
-	}
-	return false
-}
-
-func aliasTrackAndReplace(adj map[sql.ColumnId]sql.Expression, e sql.Expression) (sql.Expression, error) {
+func aliasTrackAndReplace(ctx *sql.Context, adj map[sql.ColumnId]sql.Expression, e sql.Expression) (sql.Expression, error) {
 	var id sql.ColumnId
 	if ide, ok := e.(sql.IdExpression); ok {
 		id = ide.Id()
 	}
-	newE, _, err := transform.Expr(e, func(e sql.Expression) (sql.Expression, transform.TreeIdentity, error) {
+	newE, _, err := transform.Expr(ctx, e, func(ctx *sql.Context, e sql.Expression) (sql.Expression, transform.TreeIdentity, error) {
 		switch e := e.(type) {
 		case *expression.GetField:
 			if a, _ := adj[sql.ColumnId(e.Index())]; a != nil {
@@ -125,17 +111,74 @@ func aliasTrackAndReplace(adj map[sql.ColumnId]sql.Expression, e sql.Expression)
 	return newE, nil
 }
 
-func (f *factory) buildConvert(expr sql.Expression, castToType string, typeLength, typeScale int) (sql.Expression, error) {
-	n := expression.NewConvertWithLengthAndScale(expr, castToType, typeLength, typeScale)
-	{
-		// deduplicate redundant convert
-		if expr.Type().Equals(n.Type()) {
-			f.log("eliminated convert")
-			return expr, nil
+func isStringCastType(castToType string) bool {
+	switch strings.ToLower(castToType) {
+	case expression.ConvertToChar, expression.ConvertToNChar, expression.ConvertToBinary:
+		return true
+	default:
+		return false
+	}
+}
+
+func charCastMaxBytesPerChar(ctx *sql.Context, castToType, charset string) int64 {
+	if charset != "" {
+		if cs, err := sql.ParseCharacterSet(charset); err == nil && cs.MaxLength() > 0 {
+			return cs.MaxLength()
 		}
 	}
-	if types.IsText(n.Type()) && types.IsEnum(expr.Type()) {
-		newNode, err := n.WithChildren(expression.NewEnumToString(expr))
+
+	if strings.ToLower(castToType) == expression.ConvertToNChar {
+		return sql.CharacterSet_utf8mb3.MaxLength()
+	}
+
+	if ctx != nil && ctx.Session != nil {
+		if maxLen := ctx.GetCharacterSet().MaxLength(); maxLen > 0 {
+			return maxLen
+		}
+	}
+
+	return sql.Collation_Default.CharacterSet().MaxLength()
+}
+
+func (f *factory) buildConvert(ctx *sql.Context, expr sql.Expression, castToType, charset string, typeLength, typeScale int, hasTypeLength, explicit bool) (sql.Expression, error) {
+	convType, err := expression.CreateConvertType(castToType, typeLength, typeScale)
+	if err != nil {
+		return nil, err
+	}
+
+	var n *expression.Convert
+	truncates := hasTypeLength && isStringCastType(castToType)
+
+	// MySQL rejects display widths above 4294967295 for CHAR/NCHAR/BINARY conversions with error 1439,
+	// and CHAR/NCHAR widths whose max byte length overflows uint32 with error 1690.
+	if truncates {
+		if int64(typeLength) > math.MaxUint32 {
+			return nil, sql.ErrTooBigDisplayWidth.New("cast as char", math.MaxUint32)
+		}
+
+		if strings.ToLower(castToType) != expression.ConvertToBinary {
+			maxCharBytes := charCastMaxBytesPerChar(ctx, castToType, charset)
+			if int64(typeLength) > math.MaxUint32/maxCharBytes {
+				return nil, sql.ErrIntegerOutOfRange.New("char(n)", "cast_as_char")
+			}
+		}
+
+		n = expression.NewConvertWithExplicitLength(expr, convType, castToType, typeLength, typeScale)
+	} else {
+		n = expression.NewConvertWithLengthAndScale(expr, convType, castToType, typeLength, typeScale)
+	}
+
+	// The converted type of a CHAR or BINARY conversion doesn't carry its length, so a conversion that may truncate
+	// its input can't be eliminated even when the types match.
+	// Explicit integer casts carry different decimal precision metadata from their operands, even when the SQL types
+	// are equal.
+	if !truncates && expr.Type(ctx).Equals(n.Type(ctx)) && (!explicit || !types.IsInteger(n.Type(ctx))) {
+		f.log(ctx, "eliminated convert")
+		return expr, nil
+	}
+
+	if types.IsText(n.Type(ctx)) && types.IsEnum(expr.Type(ctx)) {
+		newNode, err := n.WithChildren(ctx, expression.NewEnumToString(expr))
 		if err != nil {
 			return nil, err
 		}
@@ -144,19 +187,19 @@ func (f *factory) buildConvert(expr sql.Expression, castToType string, typeLengt
 	return n, nil
 }
 
-func (f *factory) buildJoin(l, r sql.Node, op plan.JoinType, cond sql.Expression) (sql.Node, error) {
+func (f *factory) buildJoin(ctx *sql.Context, l, r sql.Node, op plan.JoinType, cond sql.Expression) (sql.Node, error) {
 	{
 		// fold empty joins
 		// TODO: shouldn't be allowed for right outer joins or full outer joins
 		// https://github.com/dolthub/dolt/issues/10445
 		if _, empty := l.(*plan.EmptyTable); empty {
-			f.log("folded empty table join")
-			return plan.NewEmptyTableWithSchema(append(l.Schema(), r.Schema()...)), nil
+			f.log(ctx, "folded empty table join")
+			return plan.NewEmptyTableWithSchema(append(l.Schema(ctx), r.Schema(ctx)...)), nil
 		}
 		// TODO: shouldn't be allowed for full outer joins either https://github.com/dolthub/dolt/issues/10445
 		if _, empty := r.(*plan.EmptyTable); empty && !op.IsLeftOuter() {
-			f.log("folded empty table join")
-			return plan.NewEmptyTableWithSchema(append(l.Schema(), r.Schema()...)), nil
+			f.log(ctx, "folded empty table join")
+			return plan.NewEmptyTableWithSchema(append(l.Schema(ctx), r.Schema(ctx)...)), nil
 		}
 	}
 
@@ -164,15 +207,15 @@ func (f *factory) buildJoin(l, r sql.Node, op plan.JoinType, cond sql.Expression
 	{
 		// transpose right joins
 		if op.IsRightOuter() {
-			f.log("transposed right join")
-			return f.buildJoin(r, l, plan.JoinTypeLeftOuter, cond)
+			f.log(ctx, "transposed right join")
+			return f.buildJoin(ctx, r, l, plan.JoinTypeLeftOuter, cond)
 		}
 		if op == plan.JoinTypeLateralRight {
-			f.log("transposed right join")
-			return f.buildJoin(r, l, plan.JoinTypeLateralLeft, cond)
+			f.log(ctx, "transposed right join")
+			return f.buildJoin(ctx, r, l, plan.JoinTypeLateralLeft, cond)
 		}
 	}
-	return plan.NewJoin(l, r, op, cond), nil
+	return plan.NewJoin(ctx, l, r, op, cond), nil
 }
 
 func (f *factory) buildTableAlias(name string, child sql.Node) (plan.TableIdNode, error) {
@@ -202,7 +245,7 @@ func (f *factory) buildTableAlias(name string, child sql.Node) (plan.TableIdNode
 //
 // With DISTINCT ON columns, we may use columns that are not referenced by the projection, and therefore it must be
 // pushed under it. This also means that the sort node has to be pushed under distinct as well.
-func (f *factory) buildDistinct(child sql.Node, refsSubquery bool, distinctOn []sql.Expression) (sql.Node, error) {
+func (f *factory) buildDistinct(ctx *sql.Context, child sql.Node, refsSubquery bool, distinctOn []sql.Expression) (sql.Node, error) {
 	if len(distinctOn) > 0 {
 		if proj, isProj := child.(*plan.Project); isProj {
 			if sort, isSort := proj.Child.(*plan.Sort); isSort {
@@ -210,9 +253,9 @@ func (f *factory) buildDistinct(child sql.Node, refsSubquery bool, distinctOn []
 				for _, expr := range distinctOn {
 					dMap[strings.ToLower(expr.String())] = struct{}{}
 				}
-				minMatching := min(len(distinctOn), len(sort.SortFields))
+				minMatching := min(len(distinctOn), len(sort.SortConditions))
 				for i := 0; i < minMatching; i++ {
-					if _, ok := dMap[strings.ToLower(sort.SortFields[i].Column.String())]; !ok {
+					if _, ok := dMap[strings.ToLower(sort.SortConditions[i].Expr.String())]; !ok {
 						return nil, sql.ErrDistinctOnMatchOrderBy.New()
 					}
 				}
@@ -236,8 +279,8 @@ func (f *factory) buildDistinct(child sql.Node, refsSubquery bool, distinctOn []
 				projMap[strings.ToLower(p.String())] = struct{}{}
 			}
 			hasDiff := false
-			for _, s := range sort.SortFields {
-				if _, ok := projMap[strings.ToLower(s.Column.String())]; !ok {
+			for _, s := range sort.SortConditions {
+				if _, ok := projMap[strings.ToLower(s.Expr.String())]; !ok {
 					hasDiff = true
 					break
 				}
@@ -245,7 +288,7 @@ func (f *factory) buildDistinct(child sql.Node, refsSubquery bool, distinctOn []
 			if !hasDiff {
 				proj.Child = sort.Child
 				// collapse potential redundant project->project
-				proj, err := f.buildProject(proj, refsSubquery)
+				proj, err := f.buildProject(ctx, proj, refsSubquery)
 				if err != nil {
 					return nil, err
 				}
@@ -257,7 +300,7 @@ func (f *factory) buildDistinct(child sql.Node, refsSubquery bool, distinctOn []
 	return plan.NewDistinct(child, distinctOn...), nil
 }
 
-func (f *factory) buildSort(child sql.Node, exprs []sql.SortField, deps sql.ColSet, subquery bool) (sql.Node, error) {
+func (f *factory) buildSort(ctx *sql.Context, child sql.Node, exprs sql.SortConditions, deps sql.ColSet, subquery bool) (sql.Node, error) {
 	{
 		// The default binder behavior adds a projection before and after
 		// sort nodes for alias dependency correctness. In many cases the sort
@@ -279,8 +322,8 @@ func (f *factory) buildSort(child sql.Node, exprs []sql.SortField, deps sql.ColS
 				}
 			}
 			if !aliasCols.Intersects(deps) {
-				newP := plan.NewProject(p.Projections, plan.NewSort(exprs, p.Child))
-				return f.buildProject(newP, subquery)
+				newP := plan.NewProject(ctx, p.Projections, plan.NewSort(exprs, p.Child))
+				return f.buildProject(ctx, newP, subquery)
 			}
 		}
 	}

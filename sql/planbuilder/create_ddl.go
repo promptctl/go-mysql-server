@@ -112,7 +112,7 @@ func (b *Builder) buildCreateTrigger(inScope *scope, subQuery string, fullQuery 
 		triggerScope.addExpressions(newScope.exprs)
 		triggerScope.addExpressions(oldScope.exprs)
 
-		bodyScope := b.buildSubquery(triggerScope, c.TriggerSpec.Body, bodyStr, fullQuery)
+		bodyScope := b.buildBodyStatement(triggerScope, c.TriggerSpec.Body, bodyStr, fullQuery)
 		bodyNode = bodyScope.node
 	}
 
@@ -138,6 +138,31 @@ func getCurrentUserForDefiner(ctx *sql.Context, definer string) string {
 		definer = fmt.Sprintf("`%s`@`%s`", client.User, client.Address)
 	}
 	return definer
+}
+
+// checkDefinerPrivilege requires SUPER to name an account other than the current user as |definer|, as MySQL does.
+func (b *Builder) checkDefinerPrivilege(definer string) {
+	if definer == "" {
+		return
+	}
+	client := b.ctx.Session.Client()
+	if definer == (ast.AccountName{Name: client.User, Host: client.Address}).String() {
+		return
+	}
+	if state, ok := b.authQueryState.(defaultAuthorizationQueryState); ok && state.user != nil &&
+		definer == (ast.AccountName{Name: state.user.User, Host: state.user.Host}).String() {
+		return
+	}
+	auth := ast.AuthInformation{
+		AuthType:   ast.AuthType_SUPER,
+		TargetType: ast.AuthTargetType_Global,
+	}
+	if err := b.cat.AuthorizationHandler().HandleAuth(b.ctx, b.authQueryState, auth); err != nil && b.authEnabled {
+		if sql.ErrPrivilegeCheckFailed.Is(err) {
+			err = sql.ErrSpecificAccessDenied.New(sql.PrivilegeType_Super.String())
+		}
+		b.handleErr(err)
+	}
 }
 
 func (b *Builder) buildProcedureParams(procParams []ast.ProcedureParam) []plan.ProcedureParam {
@@ -298,7 +323,7 @@ func (b *Builder) validateStatement(inScope *scope, stmt ast.Statement) {
 			for _, v := range s.Variables.Names {
 				varName := strings.ToLower(v.String())
 				param := expression.NewProcedureParam(varName, typ)
-				inScope.proc.AddVar(param)
+				inScope.proc.AddVar(b.ctx, param)
 				inScope.newColumn(scopeColumn{col: varName, typ: typ, scalar: param})
 			}
 		} else if s.Cursor != nil {
@@ -374,8 +399,8 @@ func (b *Builder) validateStatement(inScope *scope, stmt ast.Statement) {
 				if col, ok := inScope.proc.GetVar(expr.String()); ok {
 					// proc param is OK
 					if pp, ok := col.scalarGf().(*expression.ProcedureParam); ok {
-						if !pp.Type().Promote().Equals(types.Int64) && !pp.Type().Promote().Equals(types.Uint64) {
-							err := fmt.Errorf("the variable '%s' has a non-integer based type: %s", pp.Name(), pp.Type().String())
+						if !pp.Type(b.ctx).Promote().Equals(types.Int64) && !pp.Type(b.ctx).Promote().Equals(types.Uint64) {
+							err := fmt.Errorf("the variable '%s' has a non-integer based type: %s", pp.Name(), pp.Type(b.ctx).String())
 							b.handleErr(err)
 						}
 					}
@@ -402,7 +427,7 @@ func (b *Builder) validateCreateProcedure(inScope *scope, createStmt string) {
 
 	inScope.initProc()
 	for _, p := range procParams {
-		inScope.proc.AddVar(expression.NewProcedureParam(strings.ToLower(p.Name), p.Type))
+		inScope.proc.AddVar(b.ctx, expression.NewProcedureParam(strings.ToLower(p.Name), p.Type))
 	}
 
 	bodyStmt := procStmt.ProcedureSpec.Body
@@ -427,6 +452,7 @@ func (b *Builder) buildCreateEvent(inScope *scope, subQuery string, fullQuery st
 		dbName = b.ctx.GetCurrentDatabase()
 	}
 	database := b.resolveDb(dbName)
+	b.checkDefinerPrivilege(c.EventSpec.Definer)
 	definer := getCurrentUserForDefiner(b.ctx, c.EventSpec.Definer)
 
 	// both 'undefined' and 'not preserve' are considered 'not preserve'
@@ -473,6 +499,7 @@ func (b *Builder) buildCreateEvent(inScope *scope, subQuery string, fullQuery st
 	}
 
 	outScope.node = plan.NewCreateEvent(
+		b.ctx,
 		database,
 		b.scheduler,
 		eventSpec.EventName.Name.String(), definer,
@@ -525,6 +552,7 @@ func (b *Builder) buildAlterEvent(inScope *scope, subQuery string, fullQuery str
 		database = b.currentDb()
 	}
 
+	b.checkDefinerPrivilege(c.EventSpec.Definer)
 	definer := getCurrentUserForDefiner(b.ctx, c.EventSpec.Definer)
 
 	var (
@@ -615,6 +643,7 @@ func (b *Builder) buildAlterEvent(inScope *scope, subQuery string, fullQuery str
 
 	outScope = inScope.push()
 	alterEvent := plan.NewAlterEvent(
+		b.ctx,
 		database,
 		b.scheduler,
 		eventName, definer,
@@ -707,7 +736,7 @@ func (b *Builder) buildCreateView(inScope *scope, subQuery string, fullQuery str
 		b.handleErr(sql.ErrDatabaseSchemaNotFound.New(c.Table.SchemaQualifier.String()))
 	}
 	createView := plan.NewCreateView(db, c.ViewSpec.ViewName.Name.String(), queryAlias, c.IfNotExists, c.OrReplace, subQuery, c.ViewSpec.Algorithm, definer, c.ViewSpec.Security)
-	outScope.node = b.modifySchemaTarget(queryScope, createView, createView.Definition.Schema())
+	outScope.node = b.modifySchemaTarget(queryScope, createView, createView.Definition.Schema(b.ctx))
 
 	return outScope
 }

@@ -16,9 +16,11 @@ package function
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/vitess/go/mysql"
-	"github.com/shopspring/decimal"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
@@ -38,7 +40,7 @@ var _ sql.FunctionExpression = (*Truncate)(nil)
 var _ sql.CollationCoercible = (*Truncate)(nil)
 
 // NewTruncate returns a new Truncate expression.
-func NewTruncate(left, right sql.Expression) sql.Expression {
+func NewTruncate(ctx *sql.Context, left, right sql.Expression) sql.Expression {
 	return &Truncate{expression.BinaryExpressionStub{LeftChild: left, RightChild: right}}
 }
 
@@ -66,58 +68,64 @@ func (t *Truncate) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	if err != nil || val == nil {
 		return nil, err
 	}
+	warned := false
 	// Convert to DOUBLE first to match MySQL warning behavior
-	val, _, err = types.Float64.Convert(ctx, val)
+	_, _, err = types.Float64.Convert(ctx, val)
 	if err != nil && sql.ErrTruncatedIncorrect.Is(err) {
+		warned = true
 		ctx.Warn(mysql.ERTruncatedWrongValue, "%s", err.Error())
 	}
 
 	// Then convert to decimal for truncation logic
+	origVal := val
 	val, _, err = types.InternalDecimalType.Convert(ctx, val)
-	if err != nil && sql.ErrTruncatedIncorrect.Is(err) {
+	if err != nil && sql.ErrTruncatedIncorrect.Is(err) && !warned {
 		ctx.Warn(mysql.ERTruncatedWrongValue, "%s", err.Error())
 	}
 
 	// Evaluate the precision
-	prec, err := t.RightChild.Eval(ctx, row)
-	if err != nil || prec == nil {
+	scale, err := t.RightChild.Eval(ctx, row)
+	if err != nil || scale == nil {
 		return nil, err
 	}
-	prec, _, err = types.Int32.Convert(ctx, prec)
+	scale, _, err = types.Int32.Convert(ctx, scale)
 	if err != nil {
 		if !sql.ErrTruncatedIncorrect.Is(err) {
 			return nil, err
 		}
 		ctx.Warn(mysql.ERTruncatedWrongValue, "%s", err.Error())
 	}
-	precision := prec.(int32)
+	s := scale.(int32)
 
-	// MySQL cuts off at 30 for larger values
-	// TODO: these limits are fine only because we can't handle decimals larger than this
-	if precision > types.DecimalTypeMaxPrecision {
-		precision = types.DecimalTypeMaxPrecision
+	dec, ok := val.(*apd.Decimal)
+	if !ok {
+		// Only floating point values, and strings holding them, are too large for a DECIMAL.
+		f, _, err := types.Float64.Convert(ctx, origVal)
+		if err != nil && !sql.ErrTruncatedIncorrect.Is(err) {
+			return nil, err
+		}
+		return truncateFloat64(f.(float64), s), nil
 	}
-	if precision < -types.DecimalTypeMaxScale {
-		precision = -types.DecimalTypeMaxScale
+
+	if s > 0 {
+		// if it's positive, it's to the right
+		if s > types.DecimalTypeMaxScale {
+			s = types.DecimalTypeMaxScale
+		}
+	} else {
+		// if it's negative, it's to the left
+		if s < -types.DecimalTypeMaxPrecision {
+			s = -types.DecimalTypeMaxPrecision
+		}
 	}
 
 	var res interface{}
 
 	// Truncate the decimal value
-	tmp := val.(decimal.Decimal)
-	if precision < 0 {
-		// For negative precision, we need to truncate digits to the left of decimal point
-		// This is different from the decimal library's Truncate method
-		// We need to divide by 10^|precision|, truncate, then multiply back
-		multiplier := decimal.NewFromInt(10).Pow(decimal.NewFromInt(int64(-precision)))
-		tmp = tmp.Div(multiplier).Truncate(0).Mul(multiplier)
-	} else {
-		// For positive precision, use the standard Truncate method
-		tmp = tmp.Truncate(precision)
-	}
+	tmp := types.DecimalTruncate(dec, s)
 
 	// Convert truncated value back to the appropriate type
-	lType := t.LeftChild.Type()
+	lType := t.LeftChild.Type(ctx)
 	if types.IsSigned(lType) {
 		res, _, err = types.Int64.Convert(ctx, tmp)
 	} else if types.IsUnsigned(lType) {
@@ -139,9 +147,33 @@ func (t *Truncate) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	return res, err
 }
 
+// truncateFloat64 truncates |f|, a value too large for a DECIMAL, to |scale| decimal places toward zero. It follows
+// the arithmetic MySQL uses for DOUBLE arguments, so that the results match.
+func truncateFloat64(f float64, scale int32) float64 {
+	places := int64(scale)
+	if places < 0 {
+		places = -places
+	}
+	pow := math.Inf(1)
+	if places <= 308 {
+		pow, _ = strconv.ParseFloat("1e"+strconv.FormatInt(places, 10), 64)
+	}
+
+	if scale < 0 {
+		if math.IsInf(pow, 0) {
+			return 0
+		}
+		return math.Trunc(f/pow) * pow
+	}
+	if math.IsInf(f*pow, 0) {
+		return f
+	}
+	return math.Trunc(f*pow) / pow
+}
+
 // IsNullable implements the Expression interface.
-func (t *Truncate) IsNullable() bool {
-	return t.LeftChild.IsNullable() || t.RightChild.IsNullable()
+func (t *Truncate) IsNullable(ctx *sql.Context) bool {
+	return t.LeftChild.IsNullable(ctx) || t.RightChild.IsNullable(ctx)
 }
 
 func (t *Truncate) String() string {
@@ -154,8 +186,8 @@ func (t *Truncate) Resolved() bool {
 }
 
 // Type implements the Expression interface.
-func (t *Truncate) Type() sql.Type {
-	return numericRetType(t.LeftChild.Type())
+func (t *Truncate) Type(ctx *sql.Context) sql.Type {
+	return numericRetType(t.LeftChild.Type(ctx))
 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
@@ -164,9 +196,9 @@ func (*Truncate) CollationCoercibility(*sql.Context) (collation sql.CollationID,
 }
 
 // WithChildren implements the Expression interface.
-func (t *Truncate) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (t *Truncate) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 2 {
 		return nil, sql.ErrInvalidChildrenNumber.New(t, len(children), 2)
 	}
-	return NewTruncate(children[0], children[1]), nil
+	return NewTruncate(ctx, children[0], children[1]), nil
 }

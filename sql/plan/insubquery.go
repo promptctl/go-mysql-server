@@ -28,13 +28,31 @@ import (
 // plan node than an expression in its evaluation).
 type InSubquery struct {
 	expression.BinaryExpressionStub
+	ctx *sql.Context
 }
 
 var _ sql.Expression = (*InSubquery)(nil)
 var _ sql.CollationCoercible = (*InSubquery)(nil)
+var _ InSubqueryExpression = (*InSubquery)(nil)
+
+// InSubqueryExpression is an expression of the form `left IN (subquery)`. Integrators that replace InSubquery with their
+// own implementation can implement this interface so that the analyzer is able to apply the same transformations, such
+// as unnesting the subquery into a semi join.
+type InSubqueryExpression interface {
+	sql.Expression
+	// Left returns the left operand of the IN expression.
+	Left() sql.Expression
+	// Right returns the right operand of the IN expression, which is usually a *Subquery.
+	Right() sql.Expression
+	// NewJoinFilter returns an equality expression comparing |left| to |right|, which is used as the join condition
+	// when the subquery is unnested into a join. |left| is the left operand of this expression, and |right| is the
+	// projection of the subquery. Returns false if no such filter can be constructed, in which case the expression is
+	// not unnested.
+	NewJoinFilter(ctx *sql.Context, left, right sql.Expression) (sql.Expression, bool, error)
+}
 
 // Type implements sql.Expression
-func (in *InSubquery) Type() sql.Type {
+func (in *InSubquery) Type(ctx *sql.Context) sql.Type {
 	return types.Boolean
 }
 
@@ -44,15 +62,15 @@ func (*InSubquery) CollationCoercibility(ctx *sql.Context) (collation sql.Collat
 }
 
 // NewInSubquery creates an InSubquery expression.
-func NewInSubquery(left sql.Expression, right sql.Expression) *InSubquery {
-	return &InSubquery{expression.BinaryExpressionStub{LeftChild: left, RightChild: right}}
+func NewInSubquery(ctx *sql.Context, left sql.Expression, right sql.Expression) *InSubquery {
+	return &InSubquery{expression.BinaryExpressionStub{LeftChild: left, RightChild: right}, ctx}
 }
 
 var nilKey, _ = hash.HashOf(nil, nil, sql.NewRow(nil))
 
 // Eval implements the Expression interface.
 func (in *InSubquery) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
-	typ := in.LeftChild.Type().Promote()
+	typ := in.LeftChild.Type(ctx).Promote()
 	left, err := in.LeftChild.Eval(ctx, row)
 	if err != nil {
 		return nil, err
@@ -72,11 +90,11 @@ func (in *InSubquery) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 
 	switch right := in.RightChild.(type) {
 	case *Subquery:
-		if types.NumColumns(typ) != types.NumColumns(right.Type()) {
-			return nil, sql.ErrInvalidOperandColumns.New(types.NumColumns(typ), types.NumColumns(right.Type()))
+		if types.NumColumns(typ) != types.NumColumns(right.Type(ctx)) {
+			return nil, sql.ErrInvalidOperandColumns.New(types.NumColumns(typ), types.NumColumns(right.Type(ctx)))
 		}
 
-		rTyp := right.Type()
+		rTyp := right.Type(ctx)
 
 		values, err := right.HashMultiple(ctx, row)
 		if err != nil {
@@ -115,6 +133,21 @@ func (in *InSubquery) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 			return false, nil
 		}
 
+		if tup, ok := rTyp.(types.TupleType); ok {
+			lVals, lok := left.([]interface{})
+			rVals, rok := val.([]interface{})
+			if lok && rok && len(lVals) == len(rVals) && len(lVals) == len(tup) {
+				cmp, hasNil, cErr := expression.NullUnsafeCompareTuples(ctx, lVals, rVals, tup)
+				if cErr != nil {
+					return nil, cErr
+				}
+				if hasNil && cmp == 0 {
+					return nil, nil
+				}
+				return cmp == 0, nil
+			}
+		}
+
 		cmp, err := rTyp.Compare(ctx, left, val)
 		if err != nil {
 			return nil, err
@@ -128,35 +161,36 @@ func (in *InSubquery) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 }
 
 // WithChildren implements the Expression interface.
-func (in *InSubquery) WithChildren(children ...sql.Expression) (sql.Expression, error) {
+func (in *InSubquery) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
 	if len(children) != 2 {
 		return nil, sql.ErrInvalidChildrenNumber.New(in, len(children), 2)
 	}
-	return NewInSubquery(children[0], children[1]), nil
+	return NewInSubquery(ctx, children[0], children[1]), nil
+}
+
+// NewJoinFilter implements the InSubqueryExpression interface.
+func (in *InSubquery) NewJoinFilter(ctx *sql.Context, left, right sql.Expression) (sql.Expression, bool, error) {
+	return expression.NewEquals(left, right), true, nil
 }
 
 // Describe implements the sql.Describable interface
-func (in *InSubquery) Describe(options sql.DescribeOptions) string {
+func (in *InSubquery) Describe(ctx *sql.Context, options sql.DescribeOptions) string {
 	pr := sql.NewTreePrinter()
 	_ = pr.WriteNode("InSubquery")
-	children := []string{fmt.Sprintf("left: %s", sql.Describe(in.Left(), options)),
-		fmt.Sprintf("right: %s", sql.Describe(in.Right(), options))}
+	children := []string{fmt.Sprintf("left: %s", sql.Describe(ctx, in.Left(), options)),
+		fmt.Sprintf("right: %s", sql.Describe(ctx, in.Right(), options))}
 	_ = pr.WriteChildren(children...)
 	return pr.String()
 }
 
 // String implements the fmt.Stringer interface
 func (in *InSubquery) String() string {
-	return in.Describe(sql.DescribeOptions{
-		Analyze:   false,
-		Estimates: false,
-		Debug:     false,
-	})
+	return fmt.Sprintf("(%s IN %s)", in.Left(), in.Right())
 }
 
 // DebugString implements the sql.DebugStringer interface
-func (in *InSubquery) DebugString() string {
-	return in.Describe(sql.DescribeOptions{
+func (in *InSubquery) DebugString(ctx *sql.Context) string {
+	return in.Describe(ctx, sql.DescribeOptions{
 		Analyze:   false,
 		Estimates: false,
 		Debug:     true,
@@ -169,13 +203,13 @@ func (in *InSubquery) Children() []sql.Expression {
 }
 
 // Dispose implements sql.Disposable
-func (in *InSubquery) Dispose() {
+func (in *InSubquery) Dispose(ctx *sql.Context) {
 	if sq, ok := in.RightChild.(*Subquery); ok {
-		sq.Dispose()
+		sq.Dispose(ctx)
 	}
 }
 
 // NewNotInSubquery creates a new NotInSubquery expression.
-func NewNotInSubquery(left sql.Expression, right sql.Expression) sql.Expression {
-	return expression.NewNot(NewInSubquery(left, right))
+func NewNotInSubquery(ctx *sql.Context, left sql.Expression, right sql.Expression) sql.Expression {
+	return expression.NewNot(NewInSubquery(ctx, left, right))
 }
